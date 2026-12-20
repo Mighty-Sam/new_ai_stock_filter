@@ -17,6 +17,14 @@ from src.data.institutional import InstitutionalFlow, format_chip_line
 from src.data.stock_metadata import StockMetadata, lookup_metadata
 from src.screener.grading import GradedScreenResult
 from src.screener.grading import format_a_source_badge
+from src.screener.cyber_pqc_universe import THEME_LABEL
+from src.screener.high_base import (
+    EXIT_RULE_TEXT,
+    HB_NOTE,
+    HB_RESONANCE_MIN_COUNT,
+    HighBaseExclusion,
+    HighBaseSignal,
+)
 from src.screener.sector_summary import format_rotation_block, format_theme_rotation_block
 from src.screener.limit_up_contraction import LimitUpContractionResult
 from src.screener.shadow_reversal import ShadowReversalResult
@@ -844,6 +852,141 @@ class TelegramClient:
                     caption_lines.append(format_chip_line(flow, indent=False))
                 self.send_photo(path, caption="\n".join(caption_lines))
                 time.sleep(batch_delay)
+
+    def _format_high_base_line(
+        self,
+        signal: HighBaseSignal,
+        index: int,
+        stock_names: Dict[str, str],
+        metadata: Dict[str, StockMetadata],
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+    ) -> str:
+        name = stock_names.get(signal.stock_code, "")
+        box = signal.box
+        tags = []
+        if signal.above_box_top:
+            tags.append("站上整理區頂")
+        if signal.resonance_count is not None and signal.resonance_count >= HB_RESONANCE_MIN_COUNT:
+            tags.append(f"族群共振 {signal.resonance_count} 檔")
+        if signal.revenue_yoy_pct is not None:
+            tags.append(f"營收{signal.revenue_label} 年增 {signal.revenue_yoy_pct:+.1f}%")
+        stars = "⭐" * signal.stars
+        lines = [
+            f"{index}. {signal.stock_code} {name}｜{signal.kind_label} {stars}".rstrip(),
+            f"   收盤 {signal.close:.2f}（{signal.daily_gain_pct:+.2f}%）| 量 {signal.volume_ratio_5d:.1f}× 5日均量"
+            + (f" | {'、'.join(tags)}" if tags else ""),
+            self._format_industry_line(signal.stock_code, metadata),
+            f"   整理 {box.length} 日（{box.start_date:%m/%d} 高 {box.peak_high:.2f}，低 {box.low:.2f}）"
+            f"| 前波 +{box.rally_gain_pct:.0f}% | 區頂 {box.top_close:.2f}",
+            f"   參考進場：{signal.entry_rule}",
+            f"   停損：收盤跌破 {signal.stop_loss_price:.2f}（{signal.risk_pct:.1f}%）"
+            + (f"｜備選中線 {signal.alt_stop_price:.2f}" if signal.alt_stop_price else ""),
+        ]
+        flow = (chip_flows or {}).get(signal.stock_code)
+        if flow is not None:
+            lines.append(format_chip_line(flow))
+        return "\n".join(lines)
+
+    def format_high_base_summary(
+        self,
+        theme_hits: List[HighBaseSignal],
+        other_hits: List[HighBaseSignal],
+        excluded: List[HighBaseExclusion],
+        stock_names: Dict[str, str],
+        scan_date: str,
+        metadata: Optional[Dict[str, StockMetadata]] = None,
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+        resonance_codes: Optional[List[str]] = None,
+        checks_skipped: Optional[List[str]] = None,
+        max_other: int = 10,
+    ) -> str:
+        meta = metadata or {}
+        lines = [
+            f"📊 高檔收斂洗盤（{THEME_LABEL} 優先）",
+            f"日期：{scan_date}",
+            f"⚠️ {HB_NOTE}",
+        ]
+        if not theme_hits and not other_hits:
+            lines.append("")
+            lines.append("今日無符合條件個股。")
+        else:
+            lines.append(f"{THEME_LABEL} {len(theme_hits)} 檔｜其他族群 {len(other_hits)} 檔")
+        if resonance_codes:
+            names = "、".join(f"{c}{stock_names.get(c, '')}" for c in resonance_codes)
+            lines.append(f"{THEME_LABEL} 今日轉強：{names}")
+
+        if theme_hits:
+            lines += ["", f"【{THEME_LABEL}】"]
+            for i, s in enumerate(theme_hits, 1):
+                lines.append(self._format_high_base_line(s, i, stock_names, meta, chip_flows))
+        if other_hits:
+            lines += ["", "【其他族群同型態】"]
+            for i, s in enumerate(other_hits[:max_other], 1):
+                lines.append(self._format_high_base_line(s, i, stock_names, meta, chip_flows))
+            if len(other_hits) > max_other:
+                lines.append(f"... 其餘 {len(other_hits) - max_other} 檔")
+        if excluded:
+            lines += ["", "不碰（已排除）："]
+            for ex in excluded:
+                lines.append(f"   {ex.stock_code} {stock_names.get(ex.stock_code, '')}：{ex.reason}")
+        if checks_skipped:
+            lines.append(f"⚠️ 資料取得失敗，未檢查：{'、'.join(checks_skipped)}")
+        lines += ["", EXIT_RULE_TEXT]
+        return "\n".join(lines)
+
+    def notify_high_base_results(
+        self,
+        theme_hits: List[HighBaseSignal],
+        other_hits: List[HighBaseSignal],
+        excluded: List[HighBaseExclusion],
+        stock_names: Dict[str, str],
+        chart_paths: Dict[str, Path],
+        scan_date: str,
+        metadata: Optional[Dict[str, StockMetadata]] = None,
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+        resonance_codes: Optional[List[str]] = None,
+        checks_skipped: Optional[List[str]] = None,
+        batch_delay: float = 1.0,
+    ) -> None:
+        if not self.configured:
+            logger.warning("Telegram 未設定")
+            return
+
+        meta = metadata or {}
+        self.send_message(
+            self.format_high_base_summary(
+                theme_hits,
+                other_hits,
+                excluded,
+                stock_names,
+                scan_date,
+                metadata=meta,
+                chip_flows=chip_flows,
+                resonance_codes=resonance_codes,
+                checks_skipped=checks_skipped,
+            )
+        )
+        time.sleep(batch_delay)
+
+        chips = chip_flows or {}
+        for s in theme_hits + other_hits:
+            path = chart_paths.get(s.stock_code)
+            if not path or not path.exists():
+                continue
+            name = stock_names.get(s.stock_code, s.stock_code)
+            caption_lines = [
+                f"📊 高檔收斂洗盤 {s.stock_code} {name}｜{s.kind_label}",
+                f"收盤 {s.close:.2f} | 區頂 {s.box.top_close:.2f} | 整理 {s.box.length} 日",
+                self._format_industry_caption(s.stock_code, meta),
+                f"參考進場：{s.entry_rule}",
+                "⚠️ 觀察名單，非買進訊號",
+                f"停損：收盤跌破 {s.stop_loss_price:.2f}（{s.risk_pct:.1f}%）",
+            ]
+            flow = chips.get(s.stock_code)
+            if flow is not None:
+                caption_lines.append(format_chip_line(flow, indent=False))
+            self.send_photo(path, caption="\n".join(caption_lines))
+            time.sleep(batch_delay)
 
     def _format_theme_line(
         self,

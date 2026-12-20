@@ -19,6 +19,7 @@ from src.data.institutional import fetch_institutional_flows
 from src.data.stock_list import get_stock_list
 from src.data.stock_metadata import get_stock_metadata, lookup_metadata
 from src.notify.telegram_client import TelegramClient
+from src.screener.high_base import scan_high_base
 from src.screener.limit_up_contraction import scan_limit_up_contraction
 from src.screener.optimized_filter import filter_optimized
 from src.screener.scanner import scan_market
@@ -96,6 +97,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="略過強勢股長黑收復均線選股（測試用）",
     )
+    parser.add_argument(
+        "--skip-high-base",
+        action="store_true",
+        help="略過高檔收斂洗盤（資安/PQC 優先）選股",
+    )
     return parser.parse_args()
 
 
@@ -112,6 +118,7 @@ def main() -> int:
     limit_up_output_dir = output_dir / "limit_up_contraction"
     shadow_reversal_output_dir = output_dir / "shadow_reversal"
     spr_output_dir = output_dir / "strong_pullback_recovery"
+    high_base_output_dir = output_dir / "high_base"
     cohort_output_dir = output_dir / "cohort"
     ma_output_dir.mkdir(parents=True, exist_ok=True)
     theme_output_dir.mkdir(parents=True, exist_ok=True)
@@ -120,6 +127,7 @@ def main() -> int:
     limit_up_output_dir.mkdir(parents=True, exist_ok=True)
     shadow_reversal_output_dir.mkdir(parents=True, exist_ok=True)
     spr_output_dir.mkdir(parents=True, exist_ok=True)
+    high_base_output_dir.mkdir(parents=True, exist_ok=True)
     cohort_output_dir.mkdir(parents=True, exist_ok=True)
 
     metadata = get_stock_metadata()
@@ -193,6 +201,15 @@ def main() -> int:
             trading_day=scan.is_trading_day,
         )
 
+    high_base_scan = None
+    if not args.skip_high_base:
+        high_base_scan = scan_high_base(
+            max_workers=args.workers,
+            stock_limit=args.limit,
+            trading_day=scan.is_trading_day,
+            metadata=metadata,
+        )
+
     stock_names = get_stock_list()
     chart_paths = {}
     theme_chart_paths = {}
@@ -201,6 +218,7 @@ def main() -> int:
     limit_up_chart_paths = {}
     shadow_reversal_chart_paths = {}
     spr_chart_paths = {}
+    high_base_chart_paths = {}
 
     for graded in results:
         result = graded.result
@@ -380,6 +398,36 @@ def main() -> int:
                 sp.recovery_days,
             )
 
+    if high_base_scan is not None:
+        # 題材股全部畫圖；其他族群只畫可進場的（不含觀察），最多 10 張
+        chart_targets = high_base_scan.theme_hits + [
+            s for s in high_base_scan.other_hits if s.is_trade
+        ][:10]
+        for hb in chart_targets:
+            name = stock_names.get(hb.stock_code, "")
+            df = high_base_scan.price_data.get(hb.stock_code)
+            if df is None:
+                continue
+            path = plot_candlestick(
+                df=df,
+                stock_code=hb.stock_code,
+                stock_name=name,
+                signal_date=hb.signal_date,
+                output_path=high_base_output_dir / f"{hb.stock_code}.png",
+                grade=None,
+                review_notes=hb.review_notes,
+            )
+            high_base_chart_paths[hb.stock_code] = path
+            logger.info(
+                "高檔收斂洗盤: %s %s | %s | 收盤 %.2f | 停損 %.2f | 題材=%s",
+                hb.stock_code,
+                name,
+                hb.kind_label,
+                hb.close,
+                hb.stop_loss_price,
+                hb.theme,
+            )
+
     scan_date_str = scan.scan_date.strftime("%Y/%m/%d")
 
     tracker = ForwardTracker()
@@ -400,6 +448,9 @@ def main() -> int:
         [s.stock_code for s in shadow_reversal_scan.results] if shadow_reversal_scan else []
     )
     spr_codes = [s.stock_code for s in spr_scan.signals if s.main_list] if spr_scan else []
+    high_base_codes = (
+        [s.stock_code for s in high_base_scan.all_hits] if high_base_scan else []
+    )
     chip_codes = sorted(
         set(
             push_codes
@@ -409,6 +460,7 @@ def main() -> int:
             + limit_up_codes
             + shadow_reversal_codes
             + spr_codes
+            + high_base_codes
         )
     )
     chip_flows = fetch_institutional_flows(chip_codes, end_date=scan.scan_date)
@@ -578,6 +630,28 @@ def main() -> int:
                     chip_flows=chip_flows,
                 )
             )
+
+        if high_base_scan is not None:
+            print()
+            logger.info(
+                "Dry run 高檔收斂洗盤：題材 %d / 其他 %d / 排除 %d",
+                len(high_base_scan.theme_hits),
+                len(high_base_scan.other_hits),
+                len(high_base_scan.excluded),
+            )
+            print(
+                client.format_high_base_summary(
+                    high_base_scan.theme_hits,
+                    high_base_scan.other_hits,
+                    high_base_scan.excluded,
+                    stock_names,
+                    scan_date_str,
+                    metadata=metadata,
+                    chip_flows=chip_flows,
+                    resonance_codes=high_base_scan.resonance_codes,
+                    checks_skipped=high_base_scan.checks_skipped,
+                )
+            )
         return 0
 
     client = TelegramClient()
@@ -663,6 +737,21 @@ def main() -> int:
             chip_flows=chip_flows,
         )
         logger.info("長黑收復均線 Telegram 推播完成")
+
+    if high_base_scan is not None:
+        client.notify_high_base_results(
+            theme_hits=high_base_scan.theme_hits,
+            other_hits=high_base_scan.other_hits,
+            excluded=high_base_scan.excluded,
+            stock_names=stock_names,
+            chart_paths=high_base_chart_paths,
+            scan_date=scan_date_str,
+            metadata=metadata,
+            chip_flows=chip_flows,
+            resonance_codes=high_base_scan.resonance_codes,
+            checks_skipped=high_base_scan.checks_skipped,
+        )
+        logger.info("高檔收斂洗盤 Telegram 推播完成")
 
     if theme_scan is not None:
         client.notify_theme_results(
