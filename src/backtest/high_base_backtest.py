@@ -60,14 +60,28 @@ def output_paths(tag: Optional[str] = None) -> Tuple[Path, Path]:
     )
 
 
+def _num(value: float) -> str:
+    return f"{value:g}"
+
+
 def config_tag(
-    entry_kinds: Optional[Iterable[str]], trail_exit_ma: str, market_filter: bool = False
+    entry_kinds: Optional[Iterable[str]],
+    trail_exit_ma: str,
+    market_filter: bool = False,
+    min_risk_pct: Optional[float] = None,
+    half_tp_r: Optional[float] = None,
 ) -> Optional[str]:
     kinds = tuple(sorted(entry_kinds)) if entry_kinds else tuple(sorted(TRADE_KINDS))
-    if kinds == tuple(sorted(TRADE_KINDS)) and trail_exit_ma == DEFAULT_TRAIL_EXIT_MA:
-        return "mkt" if market_filter else None
-    kind_part = "-".join(k.replace("+", "") for k in kinds).lower()
-    return f"{kind_part}_{trail_exit_ma}" + ("_mkt" if market_filter else "")
+    parts = []
+    if kinds != tuple(sorted(TRADE_KINDS)) or trail_exit_ma != DEFAULT_TRAIL_EXIT_MA:
+        parts.append("-".join(k.replace("+", "") for k in kinds).lower() + f"_{trail_exit_ma}")
+    if market_filter:
+        parts.append("mkt")
+    if min_risk_pct is not None:
+        parts.append(f"risk{_num(min_risk_pct)}")
+    if half_tp_r is not None:
+        parts.append(f"htp{_num(half_tp_r)}")
+    return "_".join(parts) or None
 
 
 def resolve_backtest_window(
@@ -90,8 +104,15 @@ def backtest_frame(
     entry_kinds: Optional[Iterable[str]] = None,
     trail_exit_ma: str = DEFAULT_TRAIL_EXIT_MA,
     market_regime: Optional[pd.Series] = None,
+    max_open_ma5_gap_pct: Optional[float] = None,
+    weak_close_exit: bool = False,
+    min_risk_pct: Optional[float] = None,
+    half_tp_r: Optional[float] = None,
 ) -> Tuple[List[HighBaseTrade], Counter]:
-    """單檔逐日掃描 + 模擬；df 為原始 OHLCV。entry_kinds 限定要交易的進場類型（預設全部）。"""
+    """單檔逐日掃描 + 模擬；df 為原始 OHLCV。entry_kinds 限定要交易的進場類型（預設全部）。
+
+    min_risk_pct：訊號日收盤離停損價的距離（%）不到此值就不做；half_tp_r：見 simulate_high_base_trade。
+    """
     allowed = set(entry_kinds) if entry_kinds else set(TRADE_KINDS)
     f = HBFrame(prepare_frame(df))
     trades: List[HighBaseTrade] = []
@@ -111,8 +132,18 @@ def backtest_frame(
         if market_regime_ok(market_regime, f.index[i]) is False:
             skipped["market_filter"] += 1
             continue
+        if min_risk_pct is not None and signal.risk_pct < min_risk_pct:
+            skipped["risk_below_min"] += 1
+            continue
         trade, skip_reason, exit_idx = simulate_high_base_trade(
-            f, signal, benchmark_df, max_hold_days=max_hold_days, trail_exit_ma=trail_exit_ma
+            f,
+            signal,
+            benchmark_df,
+            max_hold_days=max_hold_days,
+            trail_exit_ma=trail_exit_ma,
+            max_open_ma5_gap_pct=max_open_ma5_gap_pct,
+            weak_close_exit=weak_close_exit,
+            half_tp_r=half_tp_r,
         )
         if trade is None:
             skipped[skip_reason] += 1
@@ -131,6 +162,8 @@ def _backtest_single_stock(
     entry_kinds: Optional[Iterable[str]] = None,
     trail_exit_ma: str = DEFAULT_TRAIL_EXIT_MA,
     market_regime: Optional[pd.Series] = None,
+    min_risk_pct: Optional[float] = None,
+    half_tp_r: Optional[float] = None,
 ) -> Tuple[List[HighBaseTrade], Counter, bool]:
     # 先用 72 小時內的價格快取（需涵蓋回測起點前的暖身期）；PriceFetcher 在快取落後今日時一律重抓，
     # 那是給每日掃描用的規則，回測沒必要每次重新下載全市場。
@@ -152,6 +185,8 @@ def _backtest_single_stock(
         entry_kinds=entry_kinds,
         trail_exit_ma=trail_exit_ma,
         market_regime=market_regime,
+        min_risk_pct=min_risk_pct,
+        half_tp_r=half_tp_r,
     )
     return trades, skipped, True
 
@@ -283,8 +318,10 @@ def run_high_base_backtest(
     entry_kinds: Optional[Iterable[str]] = None,
     trail_exit_ma: str = DEFAULT_TRAIL_EXIT_MA,
     market_filter: bool = False,
+    min_risk_pct: Optional[float] = None,
+    half_tp_r: Optional[float] = None,
 ) -> dict:
-    tag = config_tag(entry_kinds, trail_exit_ma, market_filter)
+    tag = config_tag(entry_kinds, trail_exit_ma, market_filter, min_risk_pct, half_tp_r)
     explicit_window = start_date is not None or end_date is not None
     is_full_run = codes is None and stock_limit is None and not explicit_window and tag is None
     start_date, end_date = resolve_backtest_window(history_years, start_date, end_date)
@@ -314,6 +351,8 @@ def run_high_base_backtest(
                 entry_kinds,
                 trail_exit_ma,
                 market_regime,
+                min_risk_pct,
+                half_tp_r,
             ): code
             for code in universe
         }
@@ -339,6 +378,8 @@ def run_high_base_backtest(
     summary["entry_kinds"] = sorted(entry_kinds) if entry_kinds else sorted(TRADE_KINDS)
     summary["trail_exit_ma"] = trail_exit_ma
     summary["market_filter"] = market_filter
+    summary["min_risk_pct"] = min_risk_pct
+    summary["half_tp_r"] = half_tp_r
     summary["summary_path"] = str(summary_path)
     summary["trades_path"] = str(trades_path)
     summary_path.parent.mkdir(parents=True, exist_ok=True)

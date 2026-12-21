@@ -26,7 +26,7 @@ from src.backtest.high_base_simulator import (  # noqa: E402
     MAX_HOLD_DAYS,
     TRAIL_EXIT_MAS,
 )
-from src.screener.high_base import TRADE_KINDS  # noqa: E402
+from src.screener.high_base import HB_HALF_TP_R, HB_HIGH_WIN_MIN_RISK_PCT, TRADE_KINDS  # noqa: E402
 from src.screener.cyber_pqc_universe import CYBER_PQC_UNIVERSE  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -53,10 +53,18 @@ def print_summary(summary: dict) -> None:
         f"{summary['stocks_with_data']}/{summary['stocks_scanned']} 檔有資料｜"
         f"最長持有 {summary['max_hold_days']} 日｜成本 {summary['round_trip_cost_pct']}%/趟"
     )
+    trail = summary.get("trail_exit_ma", DEFAULT_TRAIL_EXIT_MA).upper()
+    half_tp_r = summary.get("half_tp_r")
+    exit_text = (
+        f"{half_tp_r:g}R 先賣一半（賣半前只看盤中停損），其餘收盤破 {trail} 出"
+        if half_tp_r is not None
+        else f"收盤破 MA5 減碼一半，破 {trail} 全出"
+    )
+    min_risk = summary.get("min_risk_pct")
     print(
-        f"進場：{'、'.join(summary.get('entry_kinds', TRADE_KINDS))}｜"
-        f"收盤破 MA5 減碼一半，破 {summary.get('trail_exit_ma', DEFAULT_TRAIL_EXIT_MA).upper()} 全出"
+        f"進場：{'、'.join(summary.get('entry_kinds', TRADE_KINDS))}｜{exit_text}"
         + ("｜0050 大盤濾網" if summary.get("market_filter") else "")
+        + (f"｜停損距離 ≥ {min_risk:g}%" if min_risk is not None else "")
     )
     for name, g in summary["groups"].items():
         print(_fmt_group(name, g))
@@ -65,7 +73,8 @@ def print_summary(summary: dict) -> None:
     for year, g in summary["by_year"].items():
         print("  " + _fmt_group(year, g))
     print()
-    print(f"出場原因：{summary['exit_reasons']}｜曾減碼一半：{summary['half_exits']} 筆")
+    half_label = "碰到停利賣一半" if half_tp_r is not None else "曾減碼一半"
+    print(f"出場原因：{summary['exit_reasons']}｜{half_label}：{summary['half_exits']} 筆")
     if summary["skipped"]:
         print(f"未進場：{summary['skipped']}（locked_limit_up = 進場B 隔日一字漲停放棄）")
     if summary["open_positions"]:
@@ -110,7 +119,30 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="0050 大盤濾網：訊號日 0050 收盤 > MA20 且 MA20 > MA60 才進場",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--min-risk",
+        type=float,
+        default=None,
+        metavar="PCT",
+        help="只做訊號日收盤離停損價 ≥ PCT%% 的交易；例：--min-risk 8",
+    )
+    parser.add_argument(
+        "--half-tp",
+        type=float,
+        default=None,
+        metavar="R",
+        help="出場改為 R 倍停損距離先賣一半（賣半前只看盤中停損），其餘收盤破 --trail-ma 出；例：--half-tp 1.5",
+    )
+    parser.add_argument(
+        "--high-win",
+        action="store_true",
+        help=f"高勝率組合：等同 --min-risk {HB_HIGH_WIN_MIN_RISK_PCT:g} --half-tp {HB_HALF_TP_R:g}",
+    )
+    args = parser.parse_args()
+    if args.high_win:
+        args.min_risk = HB_HIGH_WIN_MIN_RISK_PCT if args.min_risk is None else args.min_risk
+        args.half_tp = HB_HALF_TP_R if args.half_tp is None else args.half_tp
+    return args
 
 
 def main() -> int:
@@ -139,6 +171,8 @@ def main() -> int:
         or entry_kinds
         or args.trail_ma != DEFAULT_TRAIL_EXIT_MA
         or args.market_filter
+        or args.min_risk is not None
+        or args.half_tp is not None
     )
     cached = load_cached_summary() if full_run and not args.refresh else None
     if cached is not None:
@@ -158,6 +192,8 @@ def main() -> int:
         entry_kinds=entry_kinds,
         trail_exit_ma=args.trail_ma,
         market_filter=args.market_filter,
+        min_risk_pct=args.min_risk,
+        half_tp_r=args.half_tp,
     )
     print_summary(summary)
     return 0

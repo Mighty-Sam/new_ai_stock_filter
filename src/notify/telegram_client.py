@@ -20,8 +20,11 @@ from src.screener.grading import format_a_source_badge
 from src.screener.cyber_pqc_universe import THEME_LABEL
 from src.screener.high_base import (
     EXIT_RULE_TEXT,
+    HB_HIGH_WIN_EXIT_TEXT,
+    HB_HIGH_WIN_NOTE,
     HB_NOTE,
     HB_RESONANCE_MIN_COUNT,
+    KIND_B,
     HighBaseExclusion,
     HighBaseSignal,
 )
@@ -871,8 +874,9 @@ class TelegramClient:
         if signal.revenue_yoy_pct is not None:
             tags.append(f"營收{signal.revenue_label} 年增 {signal.revenue_yoy_pct:+.1f}%")
         stars = "⭐" * signal.stars
+        high_win = "🎯高勝率組合 " if signal.is_high_win_setup else ""
         lines = [
-            f"{index}. {signal.stock_code} {name}｜{signal.kind_label} {stars}".rstrip(),
+            f"{index}. {high_win}{signal.stock_code} {name}｜{signal.kind_label} {stars}".rstrip(),
             f"   收盤 {signal.close:.2f}（{signal.daily_gain_pct:+.2f}%）| 量 {signal.volume_ratio_5d:.1f}× 5日均量"
             + (f" | {'、'.join(tags)}" if tags else ""),
             self._format_industry_line(signal.stock_code, metadata),
@@ -882,10 +886,19 @@ class TelegramClient:
             f"   停損：收盤跌破 {signal.stop_loss_price:.2f}（{signal.risk_pct:.1f}%）"
             + (f"｜備選中線 {signal.alt_stop_price:.2f}" if signal.alt_stop_price else ""),
         ]
+        if signal.is_high_win_setup:
+            lines.append(f"   🎯 {self._high_win_target_text(signal)}")
         flow = (chip_flows or {}).get(signal.stock_code)
         if flow is not None:
             lines.append(format_chip_line(flow))
         return "\n".join(lines)
+
+    @staticmethod
+    def _high_win_target_text(signal: HighBaseSignal) -> str:
+        text = f"1.5R 停利 ≈ {signal.half_tp_price:.2f}（先賣一半），賣半前盤中破 {signal.stop_loss_price:.2f} 全出"
+        if signal.kind == KIND_B:
+            text += "；進場B 依明日開盤價重算"
+        return text
 
     def format_high_base_summary(
         self,
@@ -911,6 +924,9 @@ class TelegramClient:
             lines.append("今日無符合條件個股。")
         else:
             lines.append(f"{THEME_LABEL} {len(theme_hits)} 檔｜其他族群 {len(other_hits)} 檔")
+            high_win_count = sum(s.is_high_win_setup for s in theme_hits + other_hits)
+            if high_win_count:
+                lines.append(f"🎯 高勝率組合 {high_win_count} 檔：{HB_HIGH_WIN_NOTE}")
         if resonance_codes:
             names = "、".join(f"{c}{stock_names.get(c, '')}" for c in resonance_codes)
             lines.append(f"{THEME_LABEL} 今日轉強：{names}")
@@ -932,6 +948,8 @@ class TelegramClient:
         if checks_skipped:
             lines.append(f"⚠️ 資料取得失敗，未檢查：{'、'.join(checks_skipped)}")
         lines += ["", EXIT_RULE_TEXT]
+        if any(s.is_high_win_setup for s in theme_hits + other_hits):
+            lines.append(HB_HIGH_WIN_EXIT_TEXT)
         return "\n".join(lines)
 
     def notify_high_base_results(
@@ -982,6 +1000,9 @@ class TelegramClient:
                 "⚠️ 觀察名單，非買進訊號",
                 f"停損：收盤跌破 {s.stop_loss_price:.2f}（{s.risk_pct:.1f}%）",
             ]
+            if s.is_high_win_setup:
+                caption_lines.insert(1, "🎯 高勝率組合")
+                caption_lines.append(f"🎯 {self._high_win_target_text(s)}")
             flow = chips.get(s.stock_code)
             if flow is not None:
                 caption_lines.append(format_chip_line(flow, indent=False))

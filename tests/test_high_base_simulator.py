@@ -11,6 +11,8 @@ import pytest
 from src.backtest.high_base_backtest import backtest_frame
 from src.backtest.high_base_simulator import (
     SKIP_LOCKED_LIMIT_UP,
+    SKIP_OPEN_FAR_FROM_MA5,
+    SKIP_WEAK_CLOSE,
     simulate_high_base_trade,
 )
 from src.data.market_flags import disposal_codes_from_rows, industry_pe_medians, parse_disposal_period
@@ -111,6 +113,33 @@ def test_entry_b_buys_next_open_and_checks_same_day_close():
     assert trade.entry_price == pytest.approx(101.0)
     assert trade.entry_date == f.index[1].date()
     assert trade.exit_reason == "stop"
+
+
+def test_open_far_above_prev_ma5_skips_entry():
+    # B：隔日開盤 106，前一日 MA5 100 → 乖離 6%
+    f = _frame([(99, 101, 98, 100, 100, 94), (106, 108, 105, 107, 101, 95), (107, 109, 106, 108, 103, 96)])
+    sig = _signal(f, hb.KIND_B, stop=98.0)
+    trade, skip, _ = simulate_high_base_trade(f, sig, max_open_ma5_gap_pct=5.0)
+    assert trade is None and skip == SKIP_OPEN_FAR_FROM_MA5
+    trade, skip, _ = simulate_high_base_trade(f, sig, max_open_ma5_gap_pct=8.0)
+    assert skip is None and trade is not None
+
+
+def test_weak_close_b_sells_same_day():
+    # B：隔日開盤 101 買進，收 102 低於 (106+99)/2=102.5 → 當天收盤出場
+    f = _frame([(99, 101, 98, 100, 99, 94), (101, 106, 99, 102, 100, 95), (102, 110, 101, 109, 102, 96)])
+    trade, skip, exit_idx = simulate_high_base_trade(f, _signal(f, hb.KIND_B, stop=98.0), weak_close_exit=True)
+    assert skip is None
+    assert trade.exit_reason == "weak_close"
+    assert exit_idx == 1 and trade.hold_days == 1
+    assert trade.return_pct == pytest.approx((102 / 101 - 1) * 100, abs=0.01)
+
+
+def test_weak_close_a_skips_entry():
+    # A：收盤買進，收 100 低於 (106+98)/2=102 → 買之前就知道收弱，不進場
+    f = _frame([(99, 106, 98, 100, 99, 94), (100, 103, 99, 102, 100, 95)])
+    trade, skip, _ = simulate_high_base_trade(f, _signal(f, hb.KIND_A, stop=97.0), weak_close_exit=True)
+    assert trade is None and skip == SKIP_WEAK_CLOSE
 
 
 def test_timeout_and_open_position():
@@ -257,3 +286,53 @@ def test_config_tag_market_filter():
 
     assert config_tag(None, "ma10", market_filter=True) == "mkt"
     assert config_tag(["A+B"], "ma20", market_filter=True) == "ab_ma20_mkt"
+    assert config_tag(None, "ma10", min_risk_pct=8.0, half_tp_r=1.5) == "risk8_htp1.5"
+    assert config_tag(["A+B"], "ma20", True, 8.0, None) == "ab_ma20_mkt_risk8"
+
+
+def test_half_tp_sells_half_at_target_then_trails_ma10():
+    # A：收盤 100 買進、停損 90 → 1.5R 停利 115；隔日最高 116 賣半，第三天收盤 108 < MA10 110 出清
+    f = _frame([
+        (99, 101, 98, 100, 97, 94),
+        (101, 116, 100, 112, 103, 100),
+        (112, 113, 107, 108, 109, 110),
+    ])
+    trade, skip, exit_idx = simulate_high_base_trade(f, _signal(f, hb.KIND_A, stop=90.0), half_tp_r=1.5)
+    assert skip is None and exit_idx == 2
+    assert trade.take_profit_price == pytest.approx(115.0)
+    assert trade.half_exit_date == f.index[1].date() and trade.half_exit_price == pytest.approx(115.0)
+    assert trade.exit_reason == "trail_ma10"
+    assert trade.return_pct == pytest.approx(11.5)  # (115 + 108) / 2 / 100 - 1
+
+
+def test_half_tp_ignores_ma10_before_target_and_stops_intraday():
+    # 賣半前跌破 MA10 不出場；之後盤中最低 89 碰停損 90 → 以 90 全出
+    f = _frame([
+        (99, 101, 98, 100, 97, 94),
+        (99, 100, 95, 96, 99, 99),
+        (96, 97, 89, 93, 97, 98),
+    ])
+    trade, _, exit_idx = simulate_high_base_trade(f, _signal(f, hb.KIND_A, stop=90.0), half_tp_r=1.5)
+    assert exit_idx == 2 and trade.exit_reason == "stop"
+    assert trade.half_exit_date is None
+    assert trade.return_pct == pytest.approx(-10.0)
+
+
+def test_half_tp_gap_down_below_stop_fills_at_open():
+    f = _frame([(99, 101, 98, 100, 97, 94), (85, 88, 84, 87, 95, 96)])
+    trade, _, _ = simulate_high_base_trade(f, _signal(f, hb.KIND_A, stop=90.0), half_tp_r=1.5)
+    assert trade.exit_reason == "stop" and trade.return_pct == pytest.approx(-15.0)
+
+
+def test_half_tp_same_day_stop_and_target_assumes_stop_first():
+    f = _frame([(99, 101, 98, 100, 97, 94), (100, 116, 89, 110, 100, 98)])
+    trade, _, _ = simulate_high_base_trade(f, _signal(f, hb.KIND_A, stop=90.0), half_tp_r=1.5)
+    assert trade.exit_reason == "stop" and trade.half_exit_date is None
+
+
+def test_min_risk_filter_skips_tight_stops():
+    raw = pd.read_csv(FIXTURE, index_col="date", parse_dates=True)
+    kept, _ = backtest_frame("6590", raw, None, date(2026, 11, 1), date(2026, 12, 18), min_risk_pct=8.0)
+    assert [t.entry_date for t in kept] == [date(2026, 12, 3)]  # 12/3 停損距離 10%
+    none, skipped = backtest_frame("6590", raw, None, date(2026, 11, 1), date(2026, 12, 18), min_risk_pct=12.0)
+    assert none == [] and skipped["risk_below_min"] >= 1

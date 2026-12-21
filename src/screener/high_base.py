@@ -59,6 +59,9 @@ HB_PE_MAX_MULT_OF_INDUSTRY = 2.0  # 本益比 > 同業中位數 2 倍視為「�
 HB_RESONANCE_MIN_GAIN_PCT = 2.0
 HB_RESONANCE_MIN_COUNT = 2
 HB_MIN_BARS = 130
+# 高勝率組合：訊號日收盤離停損 ≥ 8%，出場改為 1.5R 先賣一半（賣半前只看停損）、其餘收盤破 MA10
+HB_HIGH_WIN_MIN_RISK_PCT = 8.0
+HB_HALF_TP_R = 1.5
 
 KIND_A = "A"
 KIND_B = "B"
@@ -78,6 +81,15 @@ HB_NOTE = (
     "觀察名單，非買進訊號：全市場回測扣成本後約打平"
     "（2023/12–2026 勝率 28.5%、2021–2023 勝率 27.7%），獲利集中在少數大漲股；"
     "兩段期間都較好的只有「收盤站上整理區頂」"
+)
+
+HB_HIGH_WIN_EXIT_TEXT = (
+    "🎯 高勝率組合出場：盤中碰 1.5R 停利先賣一半；賣半前只看停損（盤中跌破全出），"
+    "賣半後剩下的收盤破 MA10 出"
+)
+HB_HIGH_WIN_NOTE = (
+    "訊號日收盤離停損 ≥ 8%；回測扣成本 2023/12–2026 勝率 50%、每筆 +3.0%，"
+    "2021–2023 勝率 44%、每筆 +1.7%；虧損單平均約 −11.5%，部位要小"
 )
 
 
@@ -145,6 +157,15 @@ class HighBaseSignal:
         if self.kind == KIND_B:
             return "明日開盤買進；一字漲停買不到就放棄"
         return f"明日收盤 > {self.close:.2f} 且站上 MA5 即成立進場A"
+
+    @property
+    def is_high_win_setup(self) -> bool:
+        return self.is_trade and self.risk_pct >= HB_HIGH_WIN_MIN_RISK_PCT
+
+    @property
+    def half_tp_price(self) -> float:
+        """以今日收盤估的 1.5R 停利價；進場B 實際以隔日開盤價重算。"""
+        return round(self.close + HB_HALF_TP_R * (self.close - self.stop_loss_price), 2)
 
     @property
     def stars(self) -> int:
@@ -477,7 +498,7 @@ def _process_high_base_stock(
 def sort_high_base_signals(signals: List[HighBaseSignal]) -> List[HighBaseSignal]:
     return sorted(
         signals,
-        key=lambda s: (_KIND_ORDER.get(s.kind, 9), -s.stars, s.risk_pct),
+        key=lambda s: (not s.is_high_win_setup, _KIND_ORDER.get(s.kind, 9), -s.stars, s.risk_pct),
     )
 
 

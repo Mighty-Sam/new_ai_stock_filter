@@ -228,3 +228,29 @@ def test_telegram_summary_lists_theme_and_exclusions():
     assert hb.EXIT_RULE_TEXT in text
     assert hb.HB_NOTE in text
     assert "參考進場" in text
+
+
+def test_telegram_marks_high_win_setup_with_half_tp_price():
+    strong = _signal("6590")
+    strong.close, strong.stop_loss_price, strong.risk_pct = 100.0, 90.0, 10.0
+    plain = _signal("1111")
+    plain.close, plain.stop_loss_price, plain.risk_pct = 100.0, 96.0, 4.0
+    assert strong.is_high_win_setup and not plain.is_high_win_setup
+    assert strong.half_tp_price == pytest.approx(115.0)
+    assert [s.stock_code for s in hb.sort_high_base_signals([plain, strong])] == ["6590", "1111"]
+
+    client = TelegramClient(bot_token="", chat_id="")
+    text = client.format_high_base_summary([], [plain, strong], [], {"6590": "普鴻", "1111": "測試"}, "2026/12/03")
+    assert "🎯高勝率組合 6590 普鴻" in text
+    assert "1.5R 停利 ≈ 115.00" in text
+    assert "🎯高勝率組合 1111" not in text
+    assert hb.HB_HIGH_WIN_EXIT_TEXT in text
+
+    none_text = client.format_high_base_summary([], [plain], [], {"1111": "測試"}, "2026/12/03")
+    assert "高勝率組合" not in none_text
+
+
+def test_watch_signal_is_never_high_win():
+    watch = _signal("6590", kind=hb.KIND_WATCH)
+    watch.risk_pct = 20.0
+    assert not watch.is_high_win_setup
