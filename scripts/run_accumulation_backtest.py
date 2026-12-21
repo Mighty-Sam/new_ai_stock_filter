@@ -35,6 +35,8 @@ from src.backtest.accumulation_backtest import (  # noqa: E402
 )
 from src.backtest.accumulation_simulator import FORWARD_HORIZONS, MAX_HOLD_DAYS  # noqa: E402
 from src.data.stock_list import get_stock_list  # noqa: E402
+from src.data.stock_metadata import get_stock_metadata  # noqa: E402
+from src.notify.telegram_client import TelegramClient  # noqa: E402
 from src.screener.accumulation import scan_accumulation  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -131,14 +133,19 @@ def print_comparison(summaries: dict) -> None:
 
 
 def run_scan(args: argparse.Namespace) -> int:
+    """印出與 Telegram 推播相同的摘要（不推播）。"""
     output = scan_accumulation(max_workers=args.workers, stock_limit=args.limit, trading_day=True)
-    names = get_stock_list()
     print()
-    print(f"=== 量增價平吃貨 今日掃描（{output.scan_date}）：{len(output.results)} 檔 ===")
-    for r in output.results:
-        print(f"{r.stock_code} {names.get(r.stock_code, '')} 收 {r.close:g}（訊號日 {r.signal_date.date()}）")
-        for note in r.review_notes:
-            print(f"    {note}")
+    print(
+        TelegramClient().format_accumulation_summary(
+            output.breakouts,
+            output.watching,
+            get_stock_list(),
+            output.scan_date.isoformat(),
+            metadata=get_stock_metadata(),
+            stale_count=output.stale_count,
+        )
+    )
     return 0
 
 

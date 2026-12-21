@@ -19,6 +19,7 @@ from src.data.institutional import fetch_institutional_flows
 from src.data.stock_list import get_stock_list
 from src.data.stock_metadata import get_stock_metadata, lookup_metadata
 from src.notify.telegram_client import TelegramClient
+from src.screener.accumulation import scan_accumulation
 from src.screener.high_base import scan_high_base
 from src.screener.limit_up_contraction import scan_limit_up_contraction
 from src.screener.optimized_filter import filter_optimized
@@ -102,6 +103,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="略過高檔收斂洗盤（資安/PQC 優先）選股",
     )
+    parser.add_argument(
+        "--skip-accumulation",
+        action="store_true",
+        help="略過量增價平吃貨 → 放量突破選股",
+    )
     return parser.parse_args()
 
 
@@ -119,6 +125,7 @@ def main() -> int:
     shadow_reversal_output_dir = output_dir / "shadow_reversal"
     spr_output_dir = output_dir / "strong_pullback_recovery"
     high_base_output_dir = output_dir / "high_base"
+    accumulation_output_dir = output_dir / "accumulation"
     cohort_output_dir = output_dir / "cohort"
     ma_output_dir.mkdir(parents=True, exist_ok=True)
     theme_output_dir.mkdir(parents=True, exist_ok=True)
@@ -128,6 +135,7 @@ def main() -> int:
     shadow_reversal_output_dir.mkdir(parents=True, exist_ok=True)
     spr_output_dir.mkdir(parents=True, exist_ok=True)
     high_base_output_dir.mkdir(parents=True, exist_ok=True)
+    accumulation_output_dir.mkdir(parents=True, exist_ok=True)
     cohort_output_dir.mkdir(parents=True, exist_ok=True)
 
     metadata = get_stock_metadata()
@@ -210,6 +218,14 @@ def main() -> int:
             metadata=metadata,
         )
 
+    accumulation_scan = None
+    if not args.skip_accumulation:
+        accumulation_scan = scan_accumulation(
+            max_workers=args.workers,
+            stock_limit=args.limit,
+            trading_day=scan.is_trading_day,
+        )
+
     stock_names = get_stock_list()
     chart_paths = {}
     theme_chart_paths = {}
@@ -219,6 +235,7 @@ def main() -> int:
     shadow_reversal_chart_paths = {}
     spr_chart_paths = {}
     high_base_chart_paths = {}
+    accumulation_chart_paths = {}
 
     for graded in results:
         result = graded.result
@@ -428,6 +445,32 @@ def main() -> int:
                 hb.theme,
             )
 
+    if accumulation_scan is not None:
+        # 只畫今日突破；吃貨中只列文字
+        for acc in accumulation_scan.breakouts:
+            name = stock_names.get(acc.stock_code, "")
+            df = accumulation_scan.price_data.get(acc.stock_code)
+            if df is None:
+                continue
+            path = plot_candlestick(
+                df=df,
+                stock_code=acc.stock_code,
+                stock_name=name,
+                signal_date=acc.setup.signal_date,
+                output_path=accumulation_output_dir / f"{acc.stock_code}.png",
+                grade=None,
+                review_notes=acc.review_notes,
+            )
+            accumulation_chart_paths[acc.stock_code] = path
+            logger.info(
+                "吃貨後放量突破: %s %s | 收盤 %.2f > 箱頂 %.2f | 停損 %.2f",
+                acc.stock_code,
+                name,
+                acc.close,
+                acc.setup.box_high,
+                acc.stop_loss_price,
+            )
+
     scan_date_str = scan.scan_date.strftime("%Y/%m/%d")
 
     tracker = ForwardTracker()
@@ -451,6 +494,9 @@ def main() -> int:
     high_base_codes = (
         [s.stock_code for s in high_base_scan.all_hits] if high_base_scan else []
     )
+    accumulation_codes = (
+        [a.stock_code for a in accumulation_scan.breakouts] if accumulation_scan else []
+    )
     chip_codes = sorted(
         set(
             push_codes
@@ -461,6 +507,7 @@ def main() -> int:
             + shadow_reversal_codes
             + spr_codes
             + high_base_codes
+            + accumulation_codes
         )
     )
     chip_flows = fetch_institutional_flows(chip_codes, end_date=scan.scan_date)
@@ -652,6 +699,25 @@ def main() -> int:
                     checks_skipped=high_base_scan.checks_skipped,
                 )
             )
+
+        if accumulation_scan is not None:
+            print()
+            logger.info(
+                "Dry run 量增價平吃貨：今日突破 %d / 吃貨中 %d",
+                len(accumulation_scan.breakouts),
+                len(accumulation_scan.watching),
+            )
+            print(
+                client.format_accumulation_summary(
+                    accumulation_scan.breakouts,
+                    accumulation_scan.watching,
+                    stock_names,
+                    scan_date_str,
+                    metadata=metadata,
+                    chip_flows=chip_flows,
+                    stale_count=accumulation_scan.stale_count,
+                )
+            )
         return 0
 
     client = TelegramClient()
@@ -752,6 +818,19 @@ def main() -> int:
             checks_skipped=high_base_scan.checks_skipped,
         )
         logger.info("高檔收斂洗盤 Telegram 推播完成")
+
+    if accumulation_scan is not None:
+        client.notify_accumulation_results(
+            breakouts=accumulation_scan.breakouts,
+            watching=accumulation_scan.watching,
+            stock_names=stock_names,
+            chart_paths=accumulation_chart_paths,
+            scan_date=scan_date_str,
+            metadata=metadata,
+            chip_flows=chip_flows,
+            stale_count=accumulation_scan.stale_count,
+        )
+        logger.info("量增價平吃貨 Telegram 推播完成")
 
     if theme_scan is not None:
         client.notify_theme_results(

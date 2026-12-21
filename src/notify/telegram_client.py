@@ -17,6 +17,7 @@ from src.data.institutional import InstitutionalFlow, format_chip_line
 from src.data.stock_metadata import StockMetadata, lookup_metadata
 from src.screener.grading import GradedScreenResult
 from src.screener.grading import format_a_source_badge
+from src.screener.accumulation import ACC_EXIT_RULE_TEXT, ACC_NOTE, AccumulationAlert
 from src.screener.cyber_pqc_universe import THEME_LABEL
 from src.screener.high_base import (
     EXIT_RULE_TEXT,
@@ -1109,3 +1110,118 @@ class TelegramClient:
                 )
                 self.send_photo(path, caption=caption)
                 time.sleep(batch_delay)
+
+    # ---------------------------------------------------------------- 量增價平吃貨
+
+    def _format_accumulation_line(
+        self,
+        alert: AccumulationAlert,
+        index: int,
+        stock_names: Dict[str, str],
+        metadata: Dict[str, StockMetadata],
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+    ) -> str:
+        s = alert.setup
+        name = stock_names.get(alert.stock_code, "")
+        if alert.is_breakout:
+            head = f"   收盤 {alert.close:.2f} 突破箱頂 {s.box_high:.2f} | 量 {alert.volume_lots:,.0f} 張"
+        else:
+            flag = "（⚠️ 跌破箱底）" if alert.below_box else ""
+            head = f"   收盤 {alert.close:.2f} | 箱型 {s.box_low:.2f}～{s.box_high:.2f}{flag}"
+        lines = [
+            f"{index}. {alert.stock_code} {name}",
+            head,
+            self._format_industry_line(alert.stock_code, metadata),
+            f"   吃貨 {s.signal_date:%m/%d}（{alert.days_since_setup} 日前）：均量 {s.base_avg_lots:,.0f}→"
+            f"{s.window_avg_lots:,.0f} 張（{s.vol_ratio:.0f}×）",
+        ]
+        if alert.is_breakout:
+            lines.append(f"   停損：收盤跌破 {alert.stop_loss_price:.2f}（箱底 −3%）")
+        flow = (chip_flows or {}).get(alert.stock_code)
+        if flow is not None and alert.is_breakout:
+            lines.append(format_chip_line(flow))
+        return "\n".join(lines)
+
+    def format_accumulation_summary(
+        self,
+        breakouts: List[AccumulationAlert],
+        watching: List[AccumulationAlert],
+        stock_names: Dict[str, str],
+        scan_date: str,
+        metadata: Optional[Dict[str, StockMetadata]] = None,
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+        stale_count: int = 0,
+        max_watching: int = 15,
+    ) -> str:
+        meta = metadata or {}
+        lines = [
+            "📊 量增價平吃貨 → 放量突破",
+            f"日期：{scan_date}",
+            f"⚠️ {ACC_NOTE}",
+            f"今日突破 {len(breakouts)} 檔｜吃貨中 {len(watching)} 檔",
+        ]
+        if breakouts:
+            lines += ["", "【🔥 今日突破（參考明日開盤進場）】"]
+            for i, a in enumerate(breakouts, 1):
+                lines.append(self._format_accumulation_line(a, i, stock_names, meta, chip_flows))
+        else:
+            lines += ["", "今日無突破個股。"]
+        if watching:
+            lines += ["", "【👀 吃貨中，等待收盤放量突破箱頂】"]
+            for i, a in enumerate(watching[:max_watching], 1):
+                lines.append(self._format_accumulation_line(a, i, stock_names, meta))
+            if len(watching) > max_watching:
+                lines.append(f"... 其餘 {len(watching) - max_watching} 檔")
+        if stale_count:
+            lines.append(f"⚠️ {stale_count} 檔資料未更新到今日，未列入")
+        if breakouts:
+            lines += ["", ACC_EXIT_RULE_TEXT]
+        return "\n".join(lines)
+
+    def notify_accumulation_results(
+        self,
+        breakouts: List[AccumulationAlert],
+        watching: List[AccumulationAlert],
+        stock_names: Dict[str, str],
+        chart_paths: Dict[str, Path],
+        scan_date: str,
+        metadata: Optional[Dict[str, StockMetadata]] = None,
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+        stale_count: int = 0,
+        batch_delay: float = 1.0,
+    ) -> None:
+        if not self.configured:
+            logger.warning("Telegram 未設定")
+            return
+
+        meta = metadata or {}
+        self.send_message(
+            self.format_accumulation_summary(
+                breakouts,
+                watching,
+                stock_names,
+                scan_date,
+                metadata=meta,
+                chip_flows=chip_flows,
+                stale_count=stale_count,
+            )
+        )
+        time.sleep(batch_delay)
+
+        chips = chip_flows or {}
+        for a in breakouts:
+            path = chart_paths.get(a.stock_code)
+            if not path or not path.exists():
+                continue
+            name = stock_names.get(a.stock_code, a.stock_code)
+            caption_lines = [
+                f"🔥 吃貨後放量突破 {a.stock_code} {name}",
+                self._format_industry_caption(a.stock_code, meta),
+                *a.review_notes,
+                "⚠️ 觀察名單，非買進訊號",
+            ]
+            flow = chips.get(a.stock_code)
+            if flow is not None:
+                caption_lines.append(format_chip_line(flow, indent=False))
+            self.send_photo(path, caption="\n".join(caption_lines))
+            time.sleep(batch_delay)

@@ -17,6 +17,11 @@
 - prior_ret_pct：窗口開始前 60 日漲跌幅（區分低檔吃貨 vs 高檔出貨）
 - pos_vs_high_pct：T 收盤距 250 日最高的位置
 - ma60_slope_pct：MA60 相對 ACC_WINDOW 根前的變化（%）；回測可選擇只做 ≥ 0（MA60 不往下）
+
+每日推播（吃貨後放量突破，與回測的 breakout_entry 同一套規則）：
+- 吃貨訊號（setup）出現後 ACC_BREAKOUT_WAIT_DAYS 根內，收盤 > 箱頂且量 ≥ 基期均量 × ACC_BREAKOUT_VOL_RATIO
+  → 今日突破，參考隔日開盤進場；等待期間又出現新吃貨訊號就改用新箱型
+- 有 setup 但尚未突破 → 吃貨中（觀察）
 """
 
 from __future__ import annotations
@@ -49,6 +54,23 @@ ACC_HIGH_LOOKBACK = 250
 ACC_MIN_BARS = ACC_WINDOW + ACC_BASE_DAYS + 1
 SHARES_PER_LOT = 1000
 _BASE_FLOOR_SHARES = 1000.0  # 基期均量不足 1 張時以 1 張計，避免除以 0
+
+# 突破進場與出場（回測與每日推播共用）
+ACC_BREAKOUT_WAIT_DAYS = 20  # 吃貨訊號後最多等幾根 K 棒突破箱頂
+ACC_BREAKOUT_VOL_RATIO = 3.0  # 突破日成交量 ≥ 基期均量 × 此倍數
+ACC_STOP_BUFFER_PCT = 3.0  # 停損：收盤 < 箱底 ×（1 − 此%）
+ACC_TRAIL_ARM_PCT = 15.0  # 收盤曾漲到買價 + 此% 後，收盤跌破 MA10 出場
+ACC_MAX_HOLD_DAYS = 40
+_STATE_LOOKBACK = 80  # 每日判斷狀態時往回重播的 K 棒數
+
+ACC_NOTE = (
+    "觀察名單，非買進訊號。回測 2021/12–2026/12 吃貨後放量突破 n=251："
+    "勝率 56%、扣成本均 +2.6%/筆；2022、2025、2026 約打平"
+)
+ACC_EXIT_RULE_TEXT = (
+    f"參考出場：收盤跌破箱底 −{ACC_STOP_BUFFER_PCT:g}% 停損；漲 {ACC_TRAIL_ARM_PCT:g}% 後收盤跌破 MA10 出場；"
+    f"最多持有 {ACC_MAX_HOLD_DAYS} 日"
+)
 
 
 @dataclass
@@ -183,27 +205,125 @@ def evaluate_accumulation(
     )
 
 
+def stop_loss_price(setup: AccumulationSignal) -> float:
+    return setup.box_low * (1 - ACC_STOP_BUFFER_PCT / 100)
+
+
+def is_breakout(f: AccFrame, idx: int, setup: AccumulationSignal) -> bool:
+    """收盤突破吃貨箱頂，且當日量 ≥ 基期均量 × ACC_BREAKOUT_VOL_RATIO。"""
+    base_shares = max(setup.base_avg_lots * SHARES_PER_LOT, _BASE_FLOOR_SHARES)
+    return bool(f.close[idx] > setup.box_high and f.volume[idx] >= base_shares * ACC_BREAKOUT_VOL_RATIO)
+
+
+@dataclass
+class AccumulationAlert:
+    """每日推播用：今日突破（breakout）或吃貨中尚未突破（watching）。"""
+
+    stock_code: str
+    kind: str  # breakout | watching
+    alert_date: pd.Timestamp
+    close: float
+    volume_lots: float
+    setup: AccumulationSignal
+    days_since_setup: int
+
+    @property
+    def is_breakout(self) -> bool:
+        return self.kind == "breakout"
+
+    @property
+    def stop_loss_price(self) -> float:
+        return stop_loss_price(self.setup)
+
+    @property
+    def below_box(self) -> bool:
+        return self.close < self.setup.box_low
+
+    @property
+    def review_notes(self) -> List[str]:
+        s = self.setup
+        notes = [
+            f"吃貨 {s.signal_date:%m/%d}：均量 {s.base_avg_lots:,.0f}→{s.window_avg_lots:,.0f} 張（{s.vol_ratio:.0f}×）",
+            f"箱型 {s.box_low:.2f}～{s.box_high:.2f}（{s.range_pct:.1f}%）",
+        ]
+        if self.is_breakout:
+            notes.append(f"今日收 {self.close:.2f} 突破箱頂，量 {self.volume_lots:,.0f} 張")
+        notes.append(f"停損：收盤跌破 {self.stop_loss_price:.2f}")
+        return notes
+
+
+def accumulation_state(f: AccFrame, idx: int, stock_code: str = "") -> Optional[AccumulationAlert]:
+    """第 idx 根 K 棒的吃貨狀態：重播最近 _STATE_LOOKBACK 根，規則與回測 breakout_entry 相同。
+
+    突破過的 setup 視為已使用；之後要有新的吃貨訊號才會再出現，而且新吃貨窗口不能包含突破那根
+    （否則突破隔天會因窗口仍是大量而又被當成「吃貨中」）。
+    """
+    if idx < ACC_MIN_BARS - 1 or idx >= len(f):
+        return None
+    setup: Optional[AccumulationSignal] = None
+    setup_idx = -1
+    last_breakout = -ACC_WINDOW - 1
+    for i in range(max(ACC_MIN_BARS - 1, idx - _STATE_LOOKBACK), idx + 1):
+        if setup is not None and i - setup_idx > ACC_BREAKOUT_WAIT_DAYS:
+            setup = None
+        if setup is not None and is_breakout(f, i, setup):
+            if i == idx:
+                return AccumulationAlert(
+                    stock_code=stock_code,
+                    kind="breakout",
+                    alert_date=f.index[i],
+                    close=float(f.close[i]),
+                    volume_lots=float(f.volume[i]) / SHARES_PER_LOT,
+                    setup=setup,
+                    days_since_setup=i - setup_idx,
+                )
+            setup = None
+            last_breakout = i
+            continue
+        if f.passes[i] and i - last_breakout >= ACC_WINDOW:
+            signal = evaluate_accumulation(f, i, stock_code=stock_code)
+            if signal is not None:
+                setup, setup_idx = signal, i
+    if setup is None:
+        return None
+    return AccumulationAlert(
+        stock_code=stock_code,
+        kind="watching",
+        alert_date=f.index[idx],
+        close=float(f.close[idx]),
+        volume_lots=float(f.volume[idx]) / SHARES_PER_LOT,
+        setup=setup,
+        days_since_setup=idx - setup_idx,
+    )
+
+
 # ---------------------------------------------------------------- 每日掃描
 
 
 @dataclass
 class AccumulationScanOutput:
-    results: List[AccumulationSignal]
+    breakouts: List[AccumulationAlert]
+    watching: List[AccumulationAlert]
     price_data: Dict[str, pd.DataFrame]
     scan_date: date
     is_trading_day: bool
+    stale_count: int = 0  # 資料未更新到最新交易日而略過的有訊號個股
+
+    @property
+    def all_alerts(self) -> List[AccumulationAlert]:
+        return self.breakouts + self.watching
 
 
 def _process_stock(
     stock_code: str,
     fetcher: PriceFetcher,
     end_date: Optional[date] = None,
-) -> Tuple[str, Optional[AccumulationSignal], Optional[pd.DataFrame]]:
+) -> Tuple[str, Optional[AccumulationAlert], Optional[pd.DataFrame]]:
     df = fetcher.fetch(stock_code, end_date=end_date)
     if df is None or len(df) < ACC_MIN_BARS:
         return stock_code, None, df
     f = AccFrame(df)
-    return stock_code, evaluate_accumulation(f, len(f) - 1, stock_code=stock_code), f.df
+    return stock_code, accumulation_state(f, len(f) - 1, stock_code=stock_code), f.df
 
 
 def scan_accumulation(
@@ -212,7 +332,7 @@ def scan_accumulation(
     end_date: Optional[date] = None,
     trading_day: Optional[bool] = None,
 ) -> AccumulationScanOutput:
-    run: ScanRun[AccumulationSignal] = run_market_scan(
+    run: ScanRun[AccumulationAlert] = run_market_scan(
         partial(_process_stock, end_date=end_date),
         max_workers=max_workers,
         stock_limit=stock_limit,
@@ -220,11 +340,24 @@ def scan_accumulation(
         desc="量增價平吃貨掃描",
         trading_day=trading_day,
     )
-    results = sorted(run.results, key=lambda r: r.vol_ratio, reverse=True)
-    logger.info("量增價平吃貨掃描：%d 檔符合 / %d 檔", len(results), run.total_codes)
+    # 只保留最新 K 棒為全市場最新交易日的結果，避免資料落後的個股以舊日期混入
+    latest = max((df.index[-1] for df in run.price_data.values() if len(df)), default=None)
+    alerts = [a for a in run.results if a.alert_date == latest]
+    stale = len(run.results) - len(alerts)
+    if stale:
+        logger.warning("量增價平吃貨：%d 檔有訊號但資料未更新到 %s，略過", stale, latest.date() if latest else "-")
+    breakouts = sorted((a for a in alerts if a.is_breakout), key=lambda a: a.setup.vol_ratio, reverse=True)
+    watching = sorted(
+        (a for a in alerts if not a.is_breakout), key=lambda a: (a.below_box, -a.setup.vol_ratio)
+    )
+    logger.info(
+        "量增價平吃貨掃描：今日突破 %d 檔、吃貨中 %d 檔 / %d 檔", len(breakouts), len(watching), run.total_codes
+    )
     return AccumulationScanOutput(
-        results=results,
+        breakouts=breakouts,
+        watching=watching,
         price_data=run.price_data,
         scan_date=run.scan_date,
         is_trading_day=run.is_trading_day,
+        stale_count=stale,
     )

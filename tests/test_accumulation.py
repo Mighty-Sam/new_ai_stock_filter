@@ -248,3 +248,56 @@ def test_skips_trade_with_missing_exit_price():
     trade, skip, _ = simulate_accumulation_trade(f, sig)
     assert trade is None
     assert skip == "bad_price"
+
+
+# ---------------------------------------------------------------- 每日狀態（推播）
+
+from src.screener.accumulation import accumulation_state  # noqa: E402
+
+
+def test_state_watching_then_breakout_then_consumed():
+    after = [47.0, 47.1, 49.5, 50.0]
+    df = make_frame(after=after)
+    f = AccFrame(df)
+    watching = accumulation_state(f, BASE_LEN + ACC_WINDOW + 1, "TEST")
+    assert watching is not None and watching.kind == "watching"
+    breakout_idx = BASE_LEN + ACC_WINDOW + 2
+    alert = accumulation_state(f, breakout_idx, "TEST")
+    assert alert is not None and alert.is_breakout
+    assert alert.stop_loss_price == pytest.approx(alert.setup.box_low * 0.97)
+    assert any("突破箱頂" in n for n in alert.review_notes)
+    # 突破後隔天：setup 已用掉，不再出現
+    assert accumulation_state(f, breakout_idx + 1, "TEST") is None
+
+
+def test_state_matches_backtest_breakout_day():
+    df = make_frame(after=[47.0, 47.1, 49.5, 50.0, 50.5, 51.0])
+    trades, _, _ = backtest_frame("TEST", df, None, *WIDE, config=AccConfig(breakout_entry=True))
+    f = AccFrame(df)
+    idx = f.index.get_loc(pd.Timestamp(trades[0].signal_date))
+    alert = accumulation_state(f, idx, "TEST")
+    assert alert.is_breakout
+    assert alert.setup.signal_date.date() == trades[0].setup_date
+
+
+def test_state_none_without_setup():
+    df = make_frame(window_volume=5_000)  # 沒放量
+    f = AccFrame(df)
+    assert accumulation_state(f, len(f) - 1, "TEST") is None
+
+
+def test_telegram_summary_lists_breakouts_and_watching():
+    from src.notify.telegram_client import TelegramClient
+
+    f = AccFrame(make_frame(after=[47.0, 47.1, 49.5]))
+    breakout = accumulation_state(f, len(f) - 1, "1111")
+    watching = accumulation_state(f, len(f) - 2, "2222")
+    text = TelegramClient("t", "c").format_accumulation_summary(
+        [breakout], [watching], {"1111": "甲", "2222": "乙"}, "2026/12/21", stale_count=3
+    )
+    assert "今日突破 1 檔｜吃貨中 1 檔" in text
+    assert "1111 甲" in text and "2222 乙" in text
+    assert "觀察名單" in text and "參考出場" in text
+    assert "3 檔資料未更新" in text
+    empty = TelegramClient("t", "c").format_accumulation_summary([], [], {}, "2026/12/21")
+    assert "今日無突破個股" in empty and "參考出場" not in empty

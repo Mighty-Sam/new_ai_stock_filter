@@ -20,11 +20,15 @@ from typing import Dict, Optional, Tuple
 import pandas as pd
 
 from src.backtest.trade_simulator import TradeResult, _to_date
-from src.screener.accumulation import AccFrame, AccumulationSignal
+from src.screener.accumulation import (
+    ACC_MAX_HOLD_DAYS,
+    ACC_STOP_BUFFER_PCT,
+    ACC_TRAIL_ARM_PCT,
+    AccFrame,
+    AccumulationSignal,
+)
 
-MAX_HOLD_DAYS = 40
-ACC_STOP_BUFFER_PCT = 3.0
-ACC_TRAIL_ARM_PCT = 15.0
+MAX_HOLD_DAYS = ACC_MAX_HOLD_DAYS
 LIMIT_UP_PCT = 9.5
 FORWARD_HORIZONS = (5, 10, 20, 40)
 EXCURSION_DAYS = 40

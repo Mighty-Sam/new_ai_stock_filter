@@ -35,13 +35,13 @@ from src.data.benchmark import fetch_benchmark
 from src.data.price_fetcher import PriceFetcher, _load_price_cache, _save_price_cache
 from src.data.stock_list import get_stock_list
 from src.screener.accumulation import (
-    _BASE_FLOOR_SHARES,
+    ACC_BREAKOUT_WAIT_DAYS,
     ACC_MIN_BARS,
     ACC_MIN_WINDOW_AVG_SHARES,
-    SHARES_PER_LOT,
     AccFrame,
     AccumulationSignal,
     evaluate_accumulation,
+    is_breakout,
 )
 
 logger = logging.getLogger(__name__)
@@ -49,8 +49,6 @@ logger = logging.getLogger(__name__)
 HISTORY_YEARS = 5
 ROUND_TRIP_COST_PCT = 0.585  # 手續費 0.1425%×2 + 證交稅 0.3%（未計折讓）
 MFE_THRESHOLDS = (20, 30, 50)
-BREAKOUT_WAIT_DAYS = 20  # 吃貨訊號後最多等幾根 K 棒突破箱頂
-BREAKOUT_VOL_RATIO = 3.0  # 突破日成交量 ≥ 基期均量 × 此倍數
 SUMMARY_PATH = Path("data/accumulation_backtest_summary.json")
 TRADES_PATH = Path("data/accumulation_backtest_trades.csv")
 
@@ -171,11 +169,6 @@ def summarize_baseline(acc: Dict[str, float]) -> Dict[str, Optional[float]]:
 # ---------------------------------------------------------------- 單檔回測
 
 
-def _is_breakout(f: AccFrame, i: int, setup: AccumulationSignal) -> bool:
-    base_shares = max(setup.base_avg_lots * SHARES_PER_LOT, _BASE_FLOOR_SHARES)
-    return bool(f.close[i] > setup.box_high and f.volume[i] >= base_shares * BREAKOUT_VOL_RATIO)
-
-
 def backtest_frame(
     stock_code: str,
     df: pd.DataFrame,
@@ -188,7 +181,7 @@ def backtest_frame(
 ) -> Tuple[List[AccumulationTrade], Counter, Dict[str, float]]:
     """單檔逐日掃描 + 模擬。
 
-    breakout_entry：吃貨訊號（setup）出現後，BREAKOUT_WAIT_DAYS 根內收盤突破箱頂且放量才進場；
+    breakout_entry：吃貨訊號（setup）出現後，ACC_BREAKOUT_WAIT_DAYS 根內收盤突破箱頂且放量才進場（is_breakout）；
     等待期間又出現新的吃貨訊號就改用新的箱型（箱型隨吃貨延續而更新）。
     """
     f = frame if frame is not None else AccFrame(df)
@@ -217,10 +210,10 @@ def backtest_frame(
             continue
 
         if config.breakout_entry and setup is not None:
-            if i - setup_idx > BREAKOUT_WAIT_DAYS:
+            if i - setup_idx > ACC_BREAKOUT_WAIT_DAYS:
                 skipped["no_breakout"] += 1
                 setup = None
-            elif _is_breakout(f, i, setup):
+            elif is_breakout(f, i, setup):
                 take(setup, trigger_idx=i)
                 setup = None
                 continue
