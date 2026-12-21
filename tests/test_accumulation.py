@@ -147,3 +147,81 @@ def test_baseline_counts_alignment():
     f = AccFrame(df)
     out = baseline_counts(f, date(2020, 1, 1), date(2030, 1, 1))
     assert out["n_mfe"] <= out["n_fwd20"]
+
+
+# ---------------------------------------------------------------- 規則變體
+
+from src.backtest import accumulation_backtest as acc_bt  # noqa: E402
+from src.backtest.accumulation_backtest import AccConfig  # noqa: E402
+
+WIDE = (date(2020, 1, 1), date(2030, 1, 1))
+
+
+def test_ma60_filter_skips_falling_trend():
+    df = make_frame(after=[47.0] * 45)
+    # 冷門期改成一路下跌（60 → 47），MA60 在吃貨窗口仍往下
+    base_idx = df.index[:BASE_LEN]
+    falling = np.linspace(60, 47.2, BASE_LEN)
+    df.loc[base_idx, ["open", "close"]] = np.column_stack([falling, falling])
+    df.loc[base_idx, "high"] = falling * 1.005
+    df.loc[base_idx, "low"] = falling * 0.995
+    plain, _, _ = backtest_frame("TEST", df, None, *WIDE)
+    filtered, skipped, _ = backtest_frame("TEST", df, None, *WIDE, config=AccConfig(ma60_filter=True))
+    assert plain and plain[0].ma60_slope_pct < 0
+    assert not filtered
+    assert skipped["ma60_falling"] > 0
+
+
+def test_breakout_entry_waits_for_close_above_box():
+    after = [47.0, 47.1, 49.5, 50.0, 50.5, 51.0]
+    df = make_frame(after=after)
+    trades, _, _ = backtest_frame("TEST", df, None, *WIDE, config=AccConfig(breakout_entry=True))
+    assert len(trades) == 1
+    t = trades[0]
+    breakout_day = df.index[BASE_LEN + ACC_WINDOW + 2].date()  # 收 49.5 那根
+    assert t.signal_date == breakout_day
+    assert t.setup_date < t.signal_date
+    assert t.entry_date == df.index[BASE_LEN + ACC_WINDOW + 3].date()
+    assert t.entry_price == pytest.approx(49.5)  # make_frame 的開盤 = 前一根收盤
+
+
+def test_breakout_entry_no_trade_without_breakout():
+    df = make_frame(after=[47.0] * 30)
+    trades, skipped, _ = backtest_frame("TEST", df, None, *WIDE, config=AccConfig(breakout_entry=True))
+    assert not trades
+    assert skipped["no_breakout"] + skipped["breakout_pending"] >= 1
+
+
+def test_breakout_requires_volume():
+    df = make_frame(after=[47.0, 49.5, 50.0, 50.5])
+    df.loc[df.index[BASE_LEN + ACC_WINDOW + 1], "volume"] = 10_000  # 突破日只有 10 張（< 基期 5 張 × 3）
+    df.loc[df.index[BASE_LEN + ACC_WINDOW + 2 :], "volume"] = 10_000
+    trades, _, _ = backtest_frame("TEST", df, None, *WIDE, config=AccConfig(breakout_entry=True))
+    assert not trades
+
+
+def test_load_history_bypasses_short_cache(monkeypatch):
+    short = make_frame().tail(80)
+    long = make_frame()
+    calls = {}
+
+    def fake_fetch(self, code, **kwargs):
+        calls.update(kwargs)
+        return long
+
+    saved = {}
+    monkeypatch.setattr(acc_bt, "_load_price_cache", lambda code: short)
+    monkeypatch.setattr(acc_bt.PriceFetcher, "fetch", fake_fetch)
+    monkeypatch.setattr(acc_bt, "_save_price_cache", lambda code, df: saved.setdefault(code, df))
+    out = acc_bt.load_history("TEST", date(2025, 3, 1))
+    assert calls["use_cache"] is False
+    assert len(out) == len(long)
+    assert "TEST" in saved
+
+
+def test_config_tags_and_paths():
+    assert AccConfig().tag is None
+    assert AccConfig(True, True).tag == "ma60_breakout"
+    summary, trades = acc_bt.output_paths(False, "ma60")
+    assert summary.name == "accumulation_backtest_summary_ma60_subset.json"
+    assert acc_bt.output_paths(True)[0] == acc_bt.SUMMARY_PATH

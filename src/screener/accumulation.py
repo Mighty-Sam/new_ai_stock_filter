@@ -16,6 +16,7 @@
 - close_pos：窗口內平均收盤位置 (收−低)/(高−低)，越接近 1 代表越常收在高點
 - prior_ret_pct：窗口開始前 60 日漲跌幅（區分低檔吃貨 vs 高檔出貨）
 - pos_vs_high_pct：T 收盤距 250 日最高的位置
+- ma60_slope_pct：MA60 相對 ACC_WINDOW 根前的變化（%）；回測可選擇只做 ≥ 0（MA60 不往下）
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ class AccumulationSignal:
     close_pos: float
     prior_ret_pct: Optional[float]
     pos_vs_high_pct: Optional[float]
+    ma60_slope_pct: Optional[float] = None
     review_notes: List[str] = field(default_factory=list)
 
 
@@ -84,6 +86,8 @@ class AccFrame:
         self.close = df["close"].to_numpy(dtype=float)
         self.volume = df["volume"].to_numpy(dtype=float)
         self.ma10 = df["ma10"].to_numpy(dtype=float)
+        ma60 = df["ma60"].astype(float)
+        self.ma60_slope_pct = ((ma60 / ma60.shift(ACC_WINDOW) - 1) * 100).to_numpy()
         self.prev_close = np.concatenate(([np.nan], self.close[:-1]))
 
         vol = df["volume"].astype(float)
@@ -146,6 +150,9 @@ def evaluate_accumulation(f: AccFrame, idx: int, stock_code: str = "") -> Option
         f"{ACC_WINDOW}日漲跌 {sign}{change:.1f}%｜箱型 {f.box_low[idx]:g}～{f.box_high[idx]:g}（{f.range_pct[idx]:.1f}%）",
         f"平均收盤位置 {f.close_pos[idx]:.2f}（1=收最高）",
     ]
+    slope = f.ma60_slope_pct[idx]
+    if not np.isnan(slope):
+        notes.append(f"MA60 {ACC_WINDOW}日變化 {slope:+.1f}%" + ("" if slope >= 0 else "（往下）"))
     return AccumulationSignal(
         stock_code=stock_code,
         signal_date=f.index[idx],
@@ -161,6 +168,7 @@ def evaluate_accumulation(f: AccFrame, idx: int, stock_code: str = "") -> Option
         close_pos=round(float(f.close_pos[idx]), 2),
         prior_ret_pct=_opt(f.prior_ret_pct[idx]),
         pos_vs_high_pct=_opt(f.pos_vs_high_pct[idx]),
+        ma60_slope_pct=_opt(f.ma60_slope_pct[idx]),
         review_notes=notes,
     )
 

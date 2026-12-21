@@ -3,6 +3,8 @@
 
   python scripts/run_accumulation_backtest.py                 # 近 5 年全市場回測
   python scripts/run_accumulation_backtest.py --codes 4198    # 只回測指定個股
+  python scripts/run_accumulation_backtest.py --ma60-filter --breakout   # 規則變體
+  python scripts/run_accumulation_backtest.py --compare       # 4 種規則組合一次比較
   python scripts/run_accumulation_backtest.py --scan          # 掃描今日符合的個股
 """
 
@@ -21,7 +23,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.backtest.accumulation_backtest import (  # noqa: E402
+    COMPARE_CONFIGS,
     HISTORY_YEARS,
+    AccConfig,
     MFE_THRESHOLDS,
     SUMMARY_PATH,
     TRADES_PATH,
@@ -60,7 +64,7 @@ def format_group(name: str, s: dict) -> str:
 
 def print_summary(summary: dict) -> None:
     print()
-    print("=== 量增價平吃貨 歷史回測 ===")
+    print(f"=== 量增價平吃貨 歷史回測：{summary['config']['label']} ===")
     print(
         f"期間 {summary['window'][0]} ~ {summary['window'][1]}，"
         f"{summary['stocks_with_data']}/{summary['stocks_scanned']} 檔有資料，"
@@ -92,6 +96,37 @@ def print_summary(summary: dict) -> None:
     print(f"摘要：{summary.get('summary_path', SUMMARY_PATH)}")
 
 
+COMPARE_COLS = (
+    ("n", "筆數", "{}"),
+    ("win_rate", "勝率", "{}%"),
+    ("avg_return_net_pct", "扣成本均報酬", "{:+.2f}%"),
+    ("median_return_pct", "中位數", "{:+.2f}%"),
+    ("profit_factor", "PF", "{}"),
+    ("fwd20_avg_pct", "20日均報酬", "{:+.2f}%"),
+    ("mfe40_ge_30_rate", "40日內≥30%", "{}%"),
+)
+
+
+def print_comparison(summaries: dict) -> None:
+    print()
+    print("=== 規則組合比較（全部已出場交易）===")
+    print("組合".ljust(26) + "".join(title.rjust(12) for _, title, _ in COMPARE_COLS))
+    for config, summary in summaries.items():
+        s = summary["groups"]["全部（已出場）"]
+        cells = [
+            (fmt.format(s[key]) if s.get(key) is not None else "-") if s.get("n") else "-"
+            for key, _, fmt in COMPARE_COLS
+        ]
+        print(config.label.ljust(26 - sum(1 for ch in config.label if ord(ch) > 127)) + "".join(c.rjust(12) for c in cells))
+    print()
+    print("各年扣成本均報酬（筆數）：")
+    for config, summary in summaries.items():
+        years = " ".join(
+            f"{y}:{s['avg_return_net_pct']:+.1f}%({s['n']})" for y, s in summary["by_year"].items() if s.get("n")
+        )
+        print(f"  {config.label}：{years}")
+
+
 def run_scan(args: argparse.Namespace) -> int:
     output = scan_accumulation(max_workers=args.workers, stock_limit=args.limit, trading_day=True)
     names = get_stock_list()
@@ -114,6 +149,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--from", dest="from_date", type=date.fromisoformat, default=None, help="起始日 YYYY-MM-DD")
     parser.add_argument("--to", dest="to_date", type=date.fromisoformat, default=None, help="結束日 YYYY-MM-DD")
     parser.add_argument("--max-hold", type=int, default=MAX_HOLD_DAYS, help="最長持有交易日")
+    parser.add_argument("--ma60-filter", action="store_true", help="只做 MA60 不往下的訊號")
+    parser.add_argument("--breakout", action="store_true", help="等收盤突破箱頂且放量才進場")
+    parser.add_argument("--compare", action="store_true", help="一次跑 4 種規則組合並比較")
     return parser.parse_args()
 
 
@@ -122,7 +160,8 @@ def main() -> int:
     args = parse_args()
     if args.scan:
         return run_scan(args)
-    summary = run_accumulation_backtest(
+    configs = COMPARE_CONFIGS if args.compare else (AccConfig(args.ma60_filter, args.breakout),)
+    summaries = run_accumulation_backtest(
         max_workers=args.workers,
         stock_limit=args.limit,
         codes=args.codes.split(",") if args.codes else None,
@@ -130,8 +169,12 @@ def main() -> int:
         start_date=args.from_date,
         end_date=args.to_date,
         max_hold_days=args.max_hold,
+        configs=configs,
     )
-    print_summary(summary)
+    for summary in summaries.values():
+        print_summary(summary)
+    if len(summaries) > 1:
+        print_comparison(summaries)
     return 0
 
 

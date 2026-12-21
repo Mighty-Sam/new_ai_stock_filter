@@ -1,6 +1,7 @@
 """量增價平吃貨 交易模擬。
 
 進場：訊號日 T → T+1 開盤買進；T+1 一字漲停（開=高=低且開盤漲幅 ≥ 9.5%）買不到 → 放棄
+      突破進場模式（trigger_idx）：吃貨訊號後等到突破日 B，改為 B+1 開盤買進；停損仍以吃貨箱型低點計算
 出場（皆以收盤判斷、以收盤價成交）：
 1. 收盤 < 箱型低點 ×（1 − ACC_STOP_BUFFER_PCT%）→ 停損（stop）
 2. 收盤曾 ≥ 買價 ×（1 + ACC_TRAIL_ARM_PCT%）後，收盤 < MA10 → 移動停利（trail_ma10）
@@ -13,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Dict, Optional, Tuple
 
 import pandas as pd
@@ -35,6 +37,7 @@ SKIP_ENTRY_BELOW_STOP = "entry_below_stop"
 @dataclass
 class AccumulationTrade(TradeResult):
     exit_reason: str = "timeout"  # stop | trail_ma10 | timeout | open
+    setup_date: Optional[date] = None  # 吃貨訊號日；突破進場時 signal_date 為突破日
     stop_loss_price: float = 0.0
     box_high: float = 0.0
     box_low: float = 0.0
@@ -47,6 +50,7 @@ class AccumulationTrade(TradeResult):
     close_pos: float = 0.0
     prior_ret_pct: Optional[float] = None
     pos_vs_high_pct: Optional[float] = None
+    ma60_slope_pct: Optional[float] = None
     fwd_returns: Dict[int, Optional[float]] = field(default_factory=dict)
     mfe_pct: Optional[float] = None  # 40 日內最高價相對買價
     mae_pct: Optional[float] = None  # 40 日內最低價相對買價
@@ -84,9 +88,14 @@ def simulate_accumulation_trade(
     max_hold_days: int = MAX_HOLD_DAYS,
     stop_buffer_pct: float = ACC_STOP_BUFFER_PCT,
     trail_arm_pct: float = ACC_TRAIL_ARM_PCT,
+    trigger_idx: Optional[int] = None,
 ) -> Tuple[Optional[AccumulationTrade], Optional[str], Optional[int]]:
-    """回傳 (交易, 略過原因, 出場 index)；交易為 None 時略過原因說明為何沒進場。"""
-    sig_idx = f.index.get_loc(signal.signal_date)
+    """回傳 (交易, 略過原因, 出場 index)；交易為 None 時略過原因說明為何沒進場。
+
+    trigger_idx：觸發進場的 K 棒（預設為吃貨訊號日本身），於下一根開盤買進。
+    """
+    setup_idx = f.index.get_loc(signal.signal_date)
+    sig_idx = setup_idx if trigger_idx is None else trigger_idx
     last_bar = len(f) - 1
     entry_idx = sig_idx + 1
     if entry_idx > last_bar:
@@ -136,7 +145,8 @@ def simulate_accumulation_trade(
 
     trade = AccumulationTrade(
         stock_code=signal.stock_code,
-        signal_date=_to_date(signal.signal_date),
+        signal_date=_to_date(f.index[sig_idx]),
+        setup_date=_to_date(signal.signal_date),
         entry_date=_to_date(entry_day),
         entry_price=round(entry_price, 4),
         exit_date=_to_date(exit_day),
@@ -160,6 +170,7 @@ def simulate_accumulation_trade(
         close_pos=signal.close_pos,
         prior_ret_pct=signal.prior_ret_pct,
         pos_vs_high_pct=signal.pos_vs_high_pct,
+        ma60_slope_pct=signal.ma60_slope_pct,
         fwd_returns=fwd,
         mfe_pct=mfe,
         mae_pct=mae,

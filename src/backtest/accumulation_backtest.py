@@ -3,6 +3,8 @@
 - 每檔逐日評估，只用當天以前的資料；同一檔持倉期間不重複進場
 - 統計只算已出場的交易；資料結束仍持有的部位另列（open）
 - 另算「同流動性門檻的所有股票日」當基準（baseline），比較訊號後的報酬與發動機率是否真的比較高
+- AccConfig 選擇規則變體：ma60_filter（MA60 不往下才算訊號）、breakout_entry（等收盤突破箱頂且放量才進場）；
+  多個變體共用同一次資料讀取（--compare）
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ import json
 import logging
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
@@ -28,12 +30,15 @@ from src.backtest.accumulation_simulator import (
     simulate_accumulation_trade,
 )
 from src.data.benchmark import fetch_benchmark
-from src.data.price_fetcher import PriceFetcher, _load_price_cache
+from src.data.price_fetcher import PriceFetcher, _load_price_cache, _save_price_cache
 from src.data.stock_list import get_stock_list
 from src.screener.accumulation import (
+    _BASE_FLOOR_SHARES,
     ACC_MIN_BARS,
     ACC_MIN_WINDOW_AVG_SHARES,
+    SHARES_PER_LOT,
     AccFrame,
+    AccumulationSignal,
     evaluate_accumulation,
 )
 
@@ -42,17 +47,42 @@ logger = logging.getLogger(__name__)
 HISTORY_YEARS = 5
 ROUND_TRIP_COST_PCT = 0.585  # 手續費 0.1425%×2 + 證交稅 0.3%（未計折讓）
 MFE_THRESHOLDS = (20, 30, 50)
+BREAKOUT_WAIT_DAYS = 20  # 吃貨訊號後最多等幾根 K 棒突破箱頂
+BREAKOUT_VOL_RATIO = 3.0  # 突破日成交量 ≥ 基期均量 × 此倍數
 SUMMARY_PATH = Path("data/accumulation_backtest_summary.json")
 TRADES_PATH = Path("data/accumulation_backtest_trades.csv")
 
 
-def output_paths(full_run: bool) -> Tuple[Path, Path]:
-    """子集合回測（--codes / --limit）另存，避免覆蓋全市場結果。"""
-    if full_run:
-        return SUMMARY_PATH, TRADES_PATH
+@dataclass(frozen=True)
+class AccConfig:
+    ma60_filter: bool = False
+    breakout_entry: bool = False
+
+    @property
+    def tag(self) -> Optional[str]:
+        parts = [name for name, on in (("ma60", self.ma60_filter), ("breakout", self.breakout_entry)) if on]
+        return "_".join(parts) or None
+
+    @property
+    def label(self) -> str:
+        parts = [name for name, on in (("MA60不往下", self.ma60_filter), ("突破箱頂進場", self.breakout_entry)) if on]
+        return " + ".join(parts) or "原始規則（訊號隔日進場）"
+
+
+COMPARE_CONFIGS = (
+    AccConfig(),
+    AccConfig(ma60_filter=True),
+    AccConfig(breakout_entry=True),
+    AccConfig(ma60_filter=True, breakout_entry=True),
+)
+
+
+def output_paths(full_run: bool, tag: Optional[str] = None) -> Tuple[Path, Path]:
+    """規則變體加上 tag；子集合回測（--codes / --limit）另存，避免覆蓋全市場結果。"""
+    suffix = "".join(f"_{part}" for part in (tag, None if full_run else "subset") if part)
     return (
-        SUMMARY_PATH.with_name("accumulation_backtest_summary_subset.json"),
-        TRADES_PATH.with_name("accumulation_backtest_trades_subset.csv"),
+        SUMMARY_PATH.with_name(f"accumulation_backtest_summary{suffix}.json"),
+        TRADES_PATH.with_name(f"accumulation_backtest_trades{suffix}.csv"),
     )
 
 
@@ -125,6 +155,11 @@ def summarize_baseline(acc: Dict[str, float]) -> Dict[str, Optional[float]]:
 # ---------------------------------------------------------------- 單檔回測
 
 
+def _is_breakout(f: AccFrame, i: int, setup: AccumulationSignal) -> bool:
+    base_shares = max(setup.base_avg_lots * SHARES_PER_LOT, _BASE_FLOOR_SHARES)
+    return bool(f.close[i] > setup.box_high and f.volume[i] >= base_shares * BREAKOUT_VOL_RATIO)
+
+
 def backtest_frame(
     stock_code: str,
     df: pd.DataFrame,
@@ -132,27 +167,88 @@ def backtest_frame(
     start_date: date,
     end_date: date,
     max_hold_days: int = MAX_HOLD_DAYS,
+    config: AccConfig = AccConfig(),
+    frame: Optional[AccFrame] = None,
 ) -> Tuple[List[AccumulationTrade], Counter, Dict[str, float]]:
-    f = AccFrame(df)
+    """單檔逐日掃描 + 模擬。
+
+    breakout_entry：吃貨訊號（setup）出現後，BREAKOUT_WAIT_DAYS 根內收盤突破箱頂且放量才進場；
+    等待期間又出現新的吃貨訊號就改用新的箱型（箱型隨吃貨延續而更新）。
+    """
+    f = frame if frame is not None else AccFrame(df)
     trades: List[AccumulationTrade] = []
     skipped: Counter = Counter()
     busy_until = -1
-    for i in np.flatnonzero(f.passes):
-        day = f.index[i].date()
-        if day < start_date or day > end_date or i <= busy_until:
-            continue
-        signal = evaluate_accumulation(f, int(i), stock_code=stock_code)
-        if signal is None:
-            continue
+    setup: Optional[AccumulationSignal] = None
+    setup_idx = -1
+
+    def take(signal: AccumulationSignal, trigger_idx: Optional[int]) -> None:
+        nonlocal busy_until
         trade, skip_reason, exit_idx = simulate_accumulation_trade(
-            f, signal, benchmark_df, max_hold_days=max_hold_days
+            f, signal, benchmark_df, max_hold_days=max_hold_days, trigger_idx=trigger_idx
         )
         if trade is None:
             skipped[skip_reason] += 1
-            continue
+            return
         trades.append(trade)
         busy_until = exit_idx if exit_idx is not None else len(f)
+
+    for i in range(ACC_MIN_BARS - 1, len(f)):
+        day = f.index[i].date()
+        if day > end_date:
+            break
+        if i <= busy_until:
+            continue
+
+        if config.breakout_entry and setup is not None:
+            if i - setup_idx > BREAKOUT_WAIT_DAYS:
+                skipped["no_breakout"] += 1
+                setup = None
+            elif _is_breakout(f, i, setup):
+                take(setup, trigger_idx=i)
+                setup = None
+                continue
+
+        if day < start_date or not f.passes[i]:
+            continue
+        signal = evaluate_accumulation(f, i, stock_code=stock_code)
+        if signal is None:
+            continue
+        if config.ma60_filter and (signal.ma60_slope_pct is None or signal.ma60_slope_pct < 0):
+            skipped["ma60_falling"] += 1
+            continue
+        if config.breakout_entry:
+            setup, setup_idx = signal, i
+        else:
+            take(signal, trigger_idx=None)
+
+    if setup is not None:
+        skipped["breakout_pending"] += 1
     return trades, skipped, baseline_counts(f, start_date, end_date)
+
+
+def load_history(stock_code: str, start_date: date) -> Optional[pd.DataFrame]:
+    """回測用的長歷史日線。
+
+    先用 72 小時內的價格快取；快取涵蓋不到暖身期就繞過快取重抓並寫回。每日掃描（PriceFetcher 預設 200 天）
+    會把長歷史快取覆寫成短資料，而 PriceFetcher.fetch 只要快取夠新就直接回傳，所以這裡必須 use_cache=False。
+    近年才上市的個股重抓後仍然較短，屬正常。
+    """
+    warmup_start = pd.Timestamp(start_date - timedelta(days=150))
+    df = _load_price_cache(stock_code)
+    if df is not None and not df.empty and df.index[0] <= warmup_start:
+        return df
+    fetcher = PriceFetcher(delay=0.05)
+    days = (date.today() - start_date).days + 150
+    fresh = fetcher.fetch(
+        stock_code, days=days, end_date=date.today(), min_rows=ACC_MIN_BARS + 5, use_cache=False
+    )
+    if fresh is None or fresh.empty:
+        return df
+    if df is None or df.empty or fresh.index[0] < df.index[0]:
+        _save_price_cache(stock_code, fresh)
+        return fresh
+    return df
 
 
 def _backtest_single_stock(
@@ -161,19 +257,21 @@ def _backtest_single_stock(
     start_date: date,
     end_date: date,
     max_hold_days: int,
-) -> Tuple[List[AccumulationTrade], Counter, Dict[str, float], bool]:
-    # 回測直接用 72 小時內的價格快取；快取較短多半是近年才上市，本來就沒有更早的資料，不必重抓
-    df = _load_price_cache(stock_code)
-    if df is None or df.empty:
-        fetcher = PriceFetcher(delay=0.05)
-        days = (date.today() - start_date).days + 150
-        df = fetcher.fetch(stock_code, days=days, end_date=date.today(), min_rows=ACC_MIN_BARS + 5)
+    configs: Tuple[AccConfig, ...],
+) -> Tuple[Dict[AccConfig, Tuple[List[AccumulationTrade], Counter]], Dict[str, float], bool]:
+    df = load_history(stock_code, start_date)
     if df is None or len(df) < ACC_MIN_BARS + 5:
-        return [], Counter(), _new_baseline(), False
-    trades, skipped, base = backtest_frame(
-        stock_code, df, benchmark_df, start_date, end_date, max_hold_days=max_hold_days
-    )
-    return trades, skipped, base, True
+        return {}, _new_baseline(), False
+    frame = AccFrame(df)
+    results: Dict[AccConfig, Tuple[List[AccumulationTrade], Counter]] = {}
+    base: Dict[str, float] = _new_baseline()
+    for config in configs:
+        trades, skipped, base = backtest_frame(
+            stock_code, df, benchmark_df, start_date, end_date,
+            max_hold_days=max_hold_days, config=config, frame=frame,
+        )
+        results[config] = (trades, skipped)
+    return results, base, True
 
 
 # ---------------------------------------------------------------- 統計
@@ -252,6 +350,9 @@ def summarize(
         _split(closed, "距 250 日高 ≤ −30%", lambda t: from_high(t) <= -30),
         _split(closed, "距 250 日高 −30%～−10%", lambda t: -30 < from_high(t) <= -10),
         _split(closed, "距 250 日高 > −10%（接近新高）", lambda t: from_high(t) > -10),
+        _split(closed, "MA60 不往下", lambda t: t.ma60_slope_pct is not None and t.ma60_slope_pct >= 0),
+        _split(closed, "MA60 往下", lambda t: t.ma60_slope_pct is not None and t.ma60_slope_pct < 0),
+        _split(closed, "冷門股 + 放量 ≥ 20×", lambda t: t.base_avg_lots < 50 and t.vol_ratio >= 20),
     ]
     groups = {"全部（已出場）": group_stats(closed), **dict(splits)}
     by_year = {
@@ -291,8 +392,8 @@ def save_trades_csv(trades: List[AccumulationTrade], path: Path = TRADES_PATH) -
         fwd = row.pop("fwd_returns")
         for h in FORWARD_HORIZONS:
             row[f"fwd{h}_pct"] = fwd.get(h)
-        for key in ("signal_date", "entry_date", "exit_date"):
-            row[key] = row[key].isoformat()
+        for key in ("signal_date", "setup_date", "entry_date", "exit_date"):
+            row[key] = row[key].isoformat() if row[key] else ""
         rows.append(row)
     pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8-sig")
 
@@ -305,7 +406,10 @@ def run_accumulation_backtest(
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
     max_hold_days: int = MAX_HOLD_DAYS,
-) -> dict:
+    configs: Iterable[AccConfig] = (AccConfig(),),
+) -> Dict[AccConfig, dict]:
+    """全市場回測；多個 configs 共用同一次資料讀取，回傳 {config: summary}。"""
+    configs = tuple(configs)
     start_date, end_date = resolve_backtest_window(history_years, start_date, end_date)
     benchmark_df = fetch_benchmark(days=(date.today() - start_date).days + 400)
 
@@ -313,45 +417,51 @@ def run_accumulation_backtest(
     if stock_limit:
         universe = universe[:stock_limit]
 
-    all_trades: List[AccumulationTrade] = []
-    skipped: Counter = Counter()
+    all_trades: Dict[AccConfig, List[AccumulationTrade]] = {c: [] for c in configs}
+    skipped: Dict[AccConfig, Counter] = {c: Counter() for c in configs}
     baseline = _new_baseline()
     stocks_with_data = 0
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
             executor.submit(
-                _backtest_single_stock, code, benchmark_df, start_date, end_date, max_hold_days
+                _backtest_single_stock, code, benchmark_df, start_date, end_date, max_hold_days, configs
             ): code
             for code in universe
         }
         for future in tqdm(as_completed(futures), total=len(futures), desc="量增價平吃貨回測"):
             try:
-                trades, skip, base, had_data = future.result()
+                per_config, base, had_data = future.result()
             except Exception as exc:
                 logger.debug("回測失敗 %s: %s", futures[future], exc)
                 continue
             stocks_with_data += int(had_data)
-            skipped.update(skip)
             for k, v in base.items():
                 baseline[k] += v
-            all_trades.extend(trades)
+            for config, (trades, skip) in per_config.items():
+                all_trades[config].extend(trades)
+                skipped[config].update(skip)
 
-    all_trades.sort(key=lambda t: (t.signal_date, t.stock_code))
-    summary = summarize(
-        all_trades, skipped, baseline, len(universe), stocks_with_data, start_date, end_date, max_hold_days
-    )
     is_full = codes is None and stock_limit is None
-    summary["scope"] = "full" if is_full else "subset"
-    summary_path, trades_path = output_paths(is_full)
-    summary["summary_path"], summary["trades_path"] = str(summary_path), str(trades_path)
-    summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    save_trades_csv(all_trades, trades_path)
-    logger.info(
-        "量增價平吃貨回測完成：%d/%d 檔有資料，%d 筆交易（%d 筆仍持有）",
-        stocks_with_data,
-        len(universe),
-        len(all_trades),
-        len(summary["open_positions"]),
-    )
-    return summary
+    summaries: Dict[AccConfig, dict] = {}
+    for config in configs:
+        trades = sorted(all_trades[config], key=lambda t: (t.signal_date, t.stock_code))
+        summary = summarize(
+            trades, skipped[config], baseline, len(universe), stocks_with_data, start_date, end_date, max_hold_days
+        )
+        summary["scope"] = "full" if is_full else "subset"
+        summary["config"] = {"label": config.label, **asdict(config)}
+        summary_path, trades_path = output_paths(is_full, config.tag)
+        summary["summary_path"], summary["trades_path"] = str(summary_path), str(trades_path)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        save_trades_csv(trades, trades_path)
+        summaries[config] = summary
+        logger.info(
+            "量增價平吃貨回測（%s）：%d/%d 檔有資料，%d 筆交易（%d 筆仍持有）",
+            config.label,
+            stocks_with_data,
+            len(universe),
+            len(trades),
+            len(summary["open_positions"]),
+        )
+    return summaries
