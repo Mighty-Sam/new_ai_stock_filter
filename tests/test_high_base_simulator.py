@@ -231,3 +231,29 @@ def test_config_tag_only_for_non_default():
 
     assert config_tag(None, "ma10") is None
     assert config_tag(["A+B"], "ma20") == "ab_ma20"
+
+
+def test_market_regime_filter_blocks_entries_in_downtrend():
+    from src.screener.high_base import market_regime_ok, prepare_market_regime
+
+    raw = pd.read_csv(FIXTURE, index_col="date", parse_dates=True)
+    days = pd.bdate_range("2026-06-01", "2026-12-31")
+    falling = pd.DataFrame({"close": [200.0 - 0.5 * i for i in range(len(days))]}, index=days)
+    rising = pd.DataFrame({"close": [100.0 + 0.5 * i for i in range(len(days))]}, index=days)
+
+    down, up = prepare_market_regime(falling), prepare_market_regime(rising)
+    assert market_regime_ok(down, pd.Timestamp("2026-12-03")) is False
+    assert market_regime_ok(up, pd.Timestamp("2026-12-03")) is True
+    assert market_regime_ok(up, pd.Timestamp("2026-06-02")) is None  # MA60 暖身不足
+
+    blocked, skipped = backtest_frame("6590", raw, None, date(2026, 11, 1), date(2026, 12, 18), market_regime=down)
+    assert blocked == [] and skipped["market_filter"] >= 1
+    allowed, _ = backtest_frame("6590", raw, None, date(2026, 11, 1), date(2026, 12, 18), market_regime=up)
+    assert [t.entry_date for t in allowed] == [date(2026, 12, 3)]
+
+
+def test_config_tag_market_filter():
+    from src.backtest.high_base_backtest import config_tag
+
+    assert config_tag(None, "ma10", market_filter=True) == "mkt"
+    assert config_tag(["A+B"], "ma20", market_filter=True) == "ab_ma20_mkt"

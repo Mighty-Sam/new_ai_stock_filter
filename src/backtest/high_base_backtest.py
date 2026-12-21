@@ -36,6 +36,8 @@ from src.screener.high_base import (
     TRADE_KINDS,
     HBFrame,
     evaluate_high_base,
+    market_regime_ok,
+    prepare_market_regime,
     prepare_frame,
 )
 
@@ -58,12 +60,14 @@ def output_paths(tag: Optional[str] = None) -> Tuple[Path, Path]:
     )
 
 
-def config_tag(entry_kinds: Optional[Iterable[str]], trail_exit_ma: str) -> Optional[str]:
+def config_tag(
+    entry_kinds: Optional[Iterable[str]], trail_exit_ma: str, market_filter: bool = False
+) -> Optional[str]:
     kinds = tuple(sorted(entry_kinds)) if entry_kinds else tuple(sorted(TRADE_KINDS))
     if kinds == tuple(sorted(TRADE_KINDS)) and trail_exit_ma == DEFAULT_TRAIL_EXIT_MA:
-        return None
+        return "mkt" if market_filter else None
     kind_part = "-".join(k.replace("+", "") for k in kinds).lower()
-    return f"{kind_part}_{trail_exit_ma}"
+    return f"{kind_part}_{trail_exit_ma}" + ("_mkt" if market_filter else "")
 
 
 def resolve_backtest_window(
@@ -85,6 +89,7 @@ def backtest_frame(
     max_hold_days: int = MAX_HOLD_DAYS,
     entry_kinds: Optional[Iterable[str]] = None,
     trail_exit_ma: str = DEFAULT_TRAIL_EXIT_MA,
+    market_regime: Optional[pd.Series] = None,
 ) -> Tuple[List[HighBaseTrade], Counter]:
     """單檔逐日掃描 + 模擬；df 為原始 OHLCV。entry_kinds 限定要交易的進場類型（預設全部）。"""
     allowed = set(entry_kinds) if entry_kinds else set(TRADE_KINDS)
@@ -102,6 +107,9 @@ def backtest_frame(
             continue
         signal = evaluate_high_base(f, i, stock_code=stock_code)
         if signal is None or signal.kind not in allowed:
+            continue
+        if market_regime_ok(market_regime, f.index[i]) is False:
+            skipped["market_filter"] += 1
             continue
         trade, skip_reason, exit_idx = simulate_high_base_trade(
             f, signal, benchmark_df, max_hold_days=max_hold_days, trail_exit_ma=trail_exit_ma
@@ -122,6 +130,7 @@ def _backtest_single_stock(
     max_hold_days: int,
     entry_kinds: Optional[Iterable[str]] = None,
     trail_exit_ma: str = DEFAULT_TRAIL_EXIT_MA,
+    market_regime: Optional[pd.Series] = None,
 ) -> Tuple[List[HighBaseTrade], Counter, bool]:
     # 先用 72 小時內的價格快取（需涵蓋回測起點前的暖身期）；PriceFetcher 在快取落後今日時一律重抓，
     # 那是給每日掃描用的規則，回測沒必要每次重新下載全市場。
@@ -142,6 +151,7 @@ def _backtest_single_stock(
         max_hold_days=max_hold_days,
         entry_kinds=entry_kinds,
         trail_exit_ma=trail_exit_ma,
+        market_regime=market_regime,
     )
     return trades, skipped, True
 
@@ -272,8 +282,9 @@ def run_high_base_backtest(
     with_revenue: bool = False,
     entry_kinds: Optional[Iterable[str]] = None,
     trail_exit_ma: str = DEFAULT_TRAIL_EXIT_MA,
+    market_filter: bool = False,
 ) -> dict:
-    tag = config_tag(entry_kinds, trail_exit_ma)
+    tag = config_tag(entry_kinds, trail_exit_ma, market_filter)
     explicit_window = start_date is not None or end_date is not None
     is_full_run = codes is None and stock_limit is None and not explicit_window and tag is None
     start_date, end_date = resolve_backtest_window(history_years, start_date, end_date)
@@ -282,6 +293,7 @@ def run_high_base_backtest(
         tag = f"{tag}_{period}" if tag else period
     summary_path, trades_path = output_paths(tag)
     benchmark_df = fetch_benchmark(days=(date.today() - start_date).days + 400)
+    market_regime = prepare_market_regime(benchmark_df) if market_filter else None
 
     universe = codes or sorted(get_stock_list().keys())
     if stock_limit:
@@ -301,6 +313,7 @@ def run_high_base_backtest(
                 max_hold_days,
                 entry_kinds,
                 trail_exit_ma,
+                market_regime,
             ): code
             for code in universe
         }
@@ -325,6 +338,7 @@ def run_high_base_backtest(
     summary["scope"] = "full" if is_full_run else "subset"
     summary["entry_kinds"] = sorted(entry_kinds) if entry_kinds else sorted(TRADE_KINDS)
     summary["trail_exit_ma"] = trail_exit_ma
+    summary["market_filter"] = market_filter
     summary["summary_path"] = str(summary_path)
     summary["trades_path"] = str(trades_path)
     summary_path.parent.mkdir(parents=True, exist_ok=True)

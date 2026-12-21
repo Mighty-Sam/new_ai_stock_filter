@@ -56,6 +56,7 @@ def print_summary(summary: dict) -> None:
     print(
         f"進場：{'、'.join(summary.get('entry_kinds', TRADE_KINDS))}｜"
         f"收盤破 MA5 減碼一半，破 {summary.get('trail_exit_ma', DEFAULT_TRAIL_EXIT_MA).upper()} 全出"
+        + ("｜0050 大盤濾網" if summary.get("market_filter") else "")
     )
     for name, g in summary["groups"].items():
         print(_fmt_group(name, g))
@@ -104,6 +105,11 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_TRAIL_EXIT_MA,
         help="收盤跌破哪條均線全部出清（預設 ma10）",
     )
+    parser.add_argument(
+        "--market-filter",
+        action="store_true",
+        help="0050 大盤濾網：訊號日 0050 收盤 > MA20 且 MA20 > MA60 才進場",
+    )
     return parser.parse_args()
 
 
@@ -132,6 +138,7 @@ def main() -> int:
         or args.with_revenue
         or entry_kinds
         or args.trail_ma != DEFAULT_TRAIL_EXIT_MA
+        or args.market_filter
     )
     cached = load_cached_summary() if full_run and not args.refresh else None
     if cached is not None:
@@ -150,6 +157,7 @@ def main() -> int:
         with_revenue=args.with_revenue,
         entry_kinds=entry_kinds,
         trail_exit_ma=args.trail_ma,
+        market_filter=args.market_filter,
     )
     print_summary(summary)
     return 0

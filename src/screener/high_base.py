@@ -423,6 +423,28 @@ def evaluate_high_base(
     )
 
 
+def prepare_market_regime(benchmark_df: Optional[pd.DataFrame]) -> Optional[pd.Series]:
+    """0050 大盤濾網（同長下影線反轉）：收盤 > MA20 且 MA20 > MA60 → True。均線暖身不足的日子不列入。"""
+    if benchmark_df is None or benchmark_df.empty:
+        return None
+    close = benchmark_df["close"].astype(float)
+    ma20 = close.rolling(20, min_periods=20).mean()
+    ma60 = close.rolling(60, min_periods=60).mean()
+    valid = ma60.notna()
+    regime = ((close > ma20) & (ma20 > ma60))[valid]
+    return regime.sort_index()
+
+
+def market_regime_ok(regime: Optional[pd.Series], as_of: pd.Timestamp) -> Optional[bool]:
+    """as_of 當天（或之前最近一個交易日）的大盤濾網；無資料回傳 None（不檢查）。"""
+    if regime is None or regime.empty:
+        return None
+    pos = regime.index.searchsorted(pd.Timestamp(as_of), side="right") - 1
+    if pos < 0:
+        return None
+    return bool(regime.iloc[pos])
+
+
 def is_strengthening(df: pd.DataFrame) -> bool:
     """族群共振用的「轉強」：當日漲 ≥ 2% 且收盤站上 MA5/10/20。"""
     if df is None or len(df) < 21:
