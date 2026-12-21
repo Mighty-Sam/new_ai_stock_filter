@@ -20,6 +20,8 @@ from src.screener.grading import format_a_source_badge
 from src.screener.cyber_pqc_universe import THEME_LABEL
 from src.screener.high_base import (
     EXIT_RULE_TEXT,
+    HB_EARLY_BLACK_BODY_PCT,
+    HB_EARLY_GAP_PCT,
     HB_HIGH_WIN_EXIT_TEXT,
     HB_HIGH_WIN_NOTE,
     HB_NOTE,
@@ -896,8 +898,11 @@ class TelegramClient:
     @staticmethod
     def _high_win_target_text(signal: HighBaseSignal) -> str:
         text = f"1.5R 停利 ≈ {signal.half_tp_price:.2f}（先賣一半），賣半前盤中破 {signal.stop_loss_price:.2f} 全出"
-        if signal.kind == KIND_B:
-            text += "；進場B 依明日開盤價重算"
+        black = f"收黑 K 實體 ≥ {HB_EARLY_BLACK_BODY_PCT:g}%"
+        if signal.early_gap_price is not None:
+            text += f"；明日開盤 < {signal.early_gap_price:.2f} 或{black} 就停損"
+        else:
+            text += f"；進場B 依明日開盤價重算，買進隔天開低 ≥ {HB_EARLY_GAP_PCT:g}% 或{black} 就停損"
         return text
 
     def format_high_base_summary(

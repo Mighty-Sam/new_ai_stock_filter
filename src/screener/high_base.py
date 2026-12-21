@@ -62,6 +62,9 @@ HB_MIN_BARS = 130
 # 高勝率組合：訊號日收盤離停損 ≥ 8%，出場改為 1.5R 先賣一半（賣半前只看停損）、其餘收盤破 MA10
 HB_HIGH_WIN_MIN_RISK_PCT = 8.0
 HB_HALF_TP_R = 1.5
+# 買進隔天（賣半前）：開盤比前收低 ≥ 2% → 開盤停損；收黑且實體 ≥ 前收 3% → 收盤停損
+HB_EARLY_GAP_PCT = 2.0
+HB_EARLY_BLACK_BODY_PCT = 3.0
 
 KIND_A = "A"
 KIND_B = "B"
@@ -85,11 +88,12 @@ HB_NOTE = (
 
 HB_HIGH_WIN_EXIT_TEXT = (
     "🎯 高勝率組合出場：盤中碰 1.5R 停利先賣一半；賣半前只看停損（盤中跌破全出），"
-    "賣半後剩下的收盤破 MA10 出"
+    f"賣半後剩下的收盤破 MA10 出；買進隔天開低 ≥ {HB_EARLY_GAP_PCT:g}% 開盤停損、"
+    f"收黑 K 實體 ≥ {HB_EARLY_BLACK_BODY_PCT:g}% 收盤停損"
 )
 HB_HIGH_WIN_NOTE = (
-    "訊號日收盤離停損 ≥ 8%；回測扣成本 2023/12–2026 勝率 50%、每筆 +3.0%，"
-    "2021–2023 勝率 44%、每筆 +1.7%；虧損單平均約 −11.5%，部位要小"
+    "訊號日收盤離停損 ≥ 8%；回測扣成本 2023/12–2026 勝率 43%、每筆 +3.0%，"
+    "2021–2023 勝率 40%、每筆 +2.1%；虧損單平均約 −8%，部位要小"
 )
 
 
@@ -166,6 +170,13 @@ class HighBaseSignal:
     def half_tp_price(self) -> float:
         """以今日收盤估的 1.5R 停利價；進場B 實際以隔日開盤價重算。"""
         return round(self.close + HB_HALF_TP_R * (self.close - self.stop_loss_price), 2)
+
+    @property
+    def early_gap_price(self) -> Optional[float]:
+        """進場A / A+B 以今日收盤買進：明日開盤低於此價就停損；進場B 要等明日買進後才知道。"""
+        if self.kind not in (KIND_A, KIND_AB):
+            return None
+        return round(self.close * (1 - HB_EARLY_GAP_PCT / 100), 2)
 
     @property
     def stars(self) -> int:

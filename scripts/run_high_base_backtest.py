@@ -26,7 +26,13 @@ from src.backtest.high_base_simulator import (  # noqa: E402
     MAX_HOLD_DAYS,
     TRAIL_EXIT_MAS,
 )
-from src.screener.high_base import HB_HALF_TP_R, HB_HIGH_WIN_MIN_RISK_PCT, TRADE_KINDS  # noqa: E402
+from src.screener.high_base import (  # noqa: E402
+    HB_EARLY_BLACK_BODY_PCT,
+    HB_EARLY_GAP_PCT,
+    HB_HALF_TP_R,
+    HB_HIGH_WIN_MIN_RISK_PCT,
+    TRADE_KINDS,
+)
 from src.screener.cyber_pqc_universe import CYBER_PQC_UNIVERSE  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -60,6 +66,8 @@ def print_summary(summary: dict) -> None:
         if half_tp_r is not None
         else f"收盤破 MA5 減碼一半，破 {trail} 全出"
     )
+    if summary.get("early_exit"):
+        exit_text += f"；買進隔天開低 ≥ {HB_EARLY_GAP_PCT:g}% 或收黑 K 實體 ≥ {HB_EARLY_BLACK_BODY_PCT:g}% 就停損"
     min_risk = summary.get("min_risk_pct")
     print(
         f"進場：{'、'.join(summary.get('entry_kinds', TRADE_KINDS))}｜{exit_text}"
@@ -134,14 +142,27 @@ def parse_args() -> argparse.Namespace:
         help="出場改為 R 倍停損距離先賣一半（賣半前只看盤中停損），其餘收盤破 --trail-ma 出；例：--half-tp 1.5",
     )
     parser.add_argument(
+        "--early-exit",
+        action="store_true",
+        help=(
+            f"買進隔天（賣半前）開低 ≥ {HB_EARLY_GAP_PCT:g}% 開盤停損、收黑 K 實體 ≥ "
+            f"{HB_EARLY_BLACK_BODY_PCT:g}% 收盤停損；需搭配 --half-tp"
+        ).replace("%", "%%"),
+    )
+    parser.add_argument(
         "--high-win",
         action="store_true",
-        help=f"高勝率組合：等同 --min-risk {HB_HIGH_WIN_MIN_RISK_PCT:g} --half-tp {HB_HALF_TP_R:g}",
+        help=(
+            f"高勝率組合：等同 --min-risk {HB_HIGH_WIN_MIN_RISK_PCT:g} --half-tp {HB_HALF_TP_R:g} --early-exit"
+        ),
     )
     args = parser.parse_args()
     if args.high_win:
         args.min_risk = HB_HIGH_WIN_MIN_RISK_PCT if args.min_risk is None else args.min_risk
         args.half_tp = HB_HALF_TP_R if args.half_tp is None else args.half_tp
+        args.early_exit = True
+    if args.early_exit and args.half_tp is None:
+        parser.error("--early-exit 需搭配 --half-tp（或用 --high-win）")
     return args
 
 
@@ -173,6 +194,7 @@ def main() -> int:
         or args.market_filter
         or args.min_risk is not None
         or args.half_tp is not None
+        or args.early_exit
     )
     cached = load_cached_summary() if full_run and not args.refresh else None
     if cached is not None:
@@ -194,6 +216,7 @@ def main() -> int:
         market_filter=args.market_filter,
         min_risk_pct=args.min_risk,
         half_tp_r=args.half_tp,
+        early_exit=args.early_exit,
     )
     print_summary(summary)
     return 0

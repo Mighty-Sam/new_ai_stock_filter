@@ -288,6 +288,7 @@ def test_config_tag_market_filter():
     assert config_tag(["A+B"], "ma20", market_filter=True) == "ab_ma20_mkt"
     assert config_tag(None, "ma10", min_risk_pct=8.0, half_tp_r=1.5) == "risk8_htp1.5"
     assert config_tag(["A+B"], "ma20", True, 8.0, None) == "ab_ma20_mkt_risk8"
+    assert config_tag(None, "ma10", min_risk_pct=8.0, half_tp_r=1.5, early_exit=True) == "risk8_htp1.5_early"
 
 
 def test_half_tp_sells_half_at_target_then_trails_ma10():
@@ -328,6 +329,59 @@ def test_half_tp_same_day_stop_and_target_assumes_stop_first():
     f = _frame([(99, 101, 98, 100, 97, 94), (100, 116, 89, 110, 100, 98)])
     trade, _, _ = simulate_high_base_trade(f, _signal(f, hb.KIND_A, stop=90.0), half_tp_r=1.5)
     assert trade.exit_reason == "stop" and trade.half_exit_date is None
+
+
+def test_early_exit_gap_down_next_day_sells_at_open():
+    # A：收盤 100 買進、停損 90；隔天開 97.5（低於 100×0.98=98）→ 開盤停損
+    f = _frame([(99, 101, 98, 100, 97, 94), (97.5, 99, 96, 98, 98, 95), (98, 116, 97, 115, 99, 96)])
+    kw = dict(half_tp_r=1.5, early_gap_pct=2.0, early_black_pct=3.0)
+    trade, _, exit_idx = simulate_high_base_trade(f, _signal(f, hb.KIND_A, stop=90.0), **kw)
+    assert exit_idx == 1 and trade.exit_reason == "early_gap"
+    assert trade.return_pct == pytest.approx(-2.5)
+
+
+def test_early_exit_big_black_candle_next_day_sells_at_close():
+    # 隔天開 101、收 97：收黑實體 4% ≥ 3% → 收盤停損
+    f = _frame([(99, 101, 98, 100, 97, 94), (101, 102, 96, 97, 98, 95), (97, 116, 96, 115, 99, 96)])
+    trade, _, exit_idx = simulate_high_base_trade(
+        f, _signal(f, hb.KIND_A, stop=90.0), half_tp_r=1.5, early_gap_pct=2.0, early_black_pct=3.0
+    )
+    assert exit_idx == 1 and trade.exit_reason == "early_black"
+    assert trade.return_pct == pytest.approx(-3.0)
+
+
+def test_early_exit_only_checks_first_day_after_entry():
+    # 隔天小紅 K；第二天才收大黑 K → 不提早出場，之後碰停利
+    f = _frame([
+        (99, 101, 98, 100, 97, 94),
+        (100, 103, 99, 102, 98, 95),
+        (102, 103, 96, 97, 99, 96),
+        (97, 116, 97, 115, 100, 97),
+    ])
+    trade, _, _ = simulate_high_base_trade(
+        f, _signal(f, hb.KIND_A, stop=90.0), half_tp_r=1.5, early_gap_pct=2.0, early_black_pct=3.0
+    )
+    assert trade.exit_reason not in ("early_gap", "early_black")
+    assert trade.half_exit_date == f.index[3].date()
+
+
+def test_early_exit_b_entry_checks_day_after_buy_day():
+    # B：隔日（index 1）開盤買進當天收大黑不算；index 2 開低 ≥ 2% 才停損
+    f = _frame([
+        (99, 101, 98, 100, 97, 94),
+        (101, 102, 96, 97, 98, 95),
+        (94, 96, 93, 95, 98, 95),
+    ])
+    trade, _, exit_idx = simulate_high_base_trade(
+        f, _signal(f, hb.KIND_B, stop=90.0), half_tp_r=1.5, early_gap_pct=2.0, early_black_pct=3.0
+    )
+    assert exit_idx == 2 and trade.exit_reason == "early_gap"
+
+
+def test_early_exit_requires_half_tp():
+    f = _frame([(99, 101, 98, 100, 97, 94), (100, 101, 99, 100, 98, 95)])
+    with pytest.raises(ValueError):
+        simulate_high_base_trade(f, _signal(f, hb.KIND_A, stop=90.0), early_gap_pct=2.0)
 
 
 def test_min_risk_filter_skips_tight_stops():

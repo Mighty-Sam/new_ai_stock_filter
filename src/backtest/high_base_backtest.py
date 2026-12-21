@@ -31,6 +31,8 @@ from src.data.monthly_revenue import fetch_monthly_revenue, revenue_yoy_as_of
 from src.data.price_fetcher import PriceFetcher, _load_price_cache
 from src.data.stock_list import get_stock_list
 from src.screener.high_base import (
+    HB_EARLY_BLACK_BODY_PCT,
+    HB_EARLY_GAP_PCT,
     HB_MIN_BARS,
     HB_REVENUE_MIN_YOY_PCT,
     TRADE_KINDS,
@@ -70,6 +72,7 @@ def config_tag(
     market_filter: bool = False,
     min_risk_pct: Optional[float] = None,
     half_tp_r: Optional[float] = None,
+    early_exit: bool = False,
 ) -> Optional[str]:
     kinds = tuple(sorted(entry_kinds)) if entry_kinds else tuple(sorted(TRADE_KINDS))
     parts = []
@@ -81,6 +84,8 @@ def config_tag(
         parts.append(f"risk{_num(min_risk_pct)}")
     if half_tp_r is not None:
         parts.append(f"htp{_num(half_tp_r)}")
+    if early_exit:
+        parts.append("early")
     return "_".join(parts) or None
 
 
@@ -108,10 +113,12 @@ def backtest_frame(
     weak_close_exit: bool = False,
     min_risk_pct: Optional[float] = None,
     half_tp_r: Optional[float] = None,
+    early_exit: bool = False,
 ) -> Tuple[List[HighBaseTrade], Counter]:
     """單檔逐日掃描 + 模擬；df 為原始 OHLCV。entry_kinds 限定要交易的進場類型（預設全部）。
 
-    min_risk_pct：訊號日收盤離停損價的距離（%）不到此值就不做；half_tp_r：見 simulate_high_base_trade。
+    min_risk_pct：訊號日收盤離停損價的距離（%）不到此值就不做；half_tp_r：見 simulate_high_base_trade；
+    early_exit：買進隔天開低 ≥ HB_EARLY_GAP_PCT% 或收黑 K 實體 ≥ HB_EARLY_BLACK_BODY_PCT% 就停損（需 half_tp_r）。
     """
     allowed = set(entry_kinds) if entry_kinds else set(TRADE_KINDS)
     f = HBFrame(prepare_frame(df))
@@ -144,6 +151,8 @@ def backtest_frame(
             max_open_ma5_gap_pct=max_open_ma5_gap_pct,
             weak_close_exit=weak_close_exit,
             half_tp_r=half_tp_r,
+            early_gap_pct=HB_EARLY_GAP_PCT if early_exit else None,
+            early_black_pct=HB_EARLY_BLACK_BODY_PCT if early_exit else None,
         )
         if trade is None:
             skipped[skip_reason] += 1
@@ -164,6 +173,7 @@ def _backtest_single_stock(
     market_regime: Optional[pd.Series] = None,
     min_risk_pct: Optional[float] = None,
     half_tp_r: Optional[float] = None,
+    early_exit: bool = False,
 ) -> Tuple[List[HighBaseTrade], Counter, bool]:
     # 先用 72 小時內的價格快取（需涵蓋回測起點前的暖身期）；PriceFetcher 在快取落後今日時一律重抓，
     # 那是給每日掃描用的規則，回測沒必要每次重新下載全市場。
@@ -187,6 +197,7 @@ def _backtest_single_stock(
         market_regime=market_regime,
         min_risk_pct=min_risk_pct,
         half_tp_r=half_tp_r,
+        early_exit=early_exit,
     )
     return trades, skipped, True
 
@@ -320,8 +331,11 @@ def run_high_base_backtest(
     market_filter: bool = False,
     min_risk_pct: Optional[float] = None,
     half_tp_r: Optional[float] = None,
+    early_exit: bool = False,
 ) -> dict:
-    tag = config_tag(entry_kinds, trail_exit_ma, market_filter, min_risk_pct, half_tp_r)
+    if early_exit and half_tp_r is None:
+        raise ValueError("early_exit 需搭配 half_tp_r 使用")
+    tag = config_tag(entry_kinds, trail_exit_ma, market_filter, min_risk_pct, half_tp_r, early_exit)
     explicit_window = start_date is not None or end_date is not None
     is_full_run = codes is None and stock_limit is None and not explicit_window and tag is None
     start_date, end_date = resolve_backtest_window(history_years, start_date, end_date)
@@ -353,6 +367,7 @@ def run_high_base_backtest(
                 market_regime,
                 min_risk_pct,
                 half_tp_r,
+                early_exit,
             ): code
             for code in universe
         }
@@ -380,6 +395,7 @@ def run_high_base_backtest(
     summary["market_filter"] = market_filter
     summary["min_risk_pct"] = min_risk_pct
     summary["half_tp_r"] = half_tp_r
+    summary["early_exit"] = early_exit
     summary["summary_path"] = str(summary_path)
     summary["trades_path"] = str(trades_path)
     summary_path.parent.mkdir(parents=True, exist_ok=True)

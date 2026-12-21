@@ -243,6 +243,7 @@ def test_telegram_marks_high_win_setup_with_half_tp_price():
     text = client.format_high_base_summary([], [plain, strong], [], {"6590": "普鴻", "1111": "測試"}, "2026/12/03")
     assert "🎯高勝率組合 6590 普鴻" in text
     assert "1.5R 停利 ≈ 115.00" in text
+    assert "明日開盤 < 98.00 或收黑 K 實體 ≥ 3% 就停損" in text
     assert "🎯高勝率組合 1111" not in text
     assert hb.HB_HIGH_WIN_EXIT_TEXT in text
 
@@ -254,3 +255,11 @@ def test_watch_signal_is_never_high_win():
     watch = _signal("6590", kind=hb.KIND_WATCH)
     watch.risk_pct = 20.0
     assert not watch.is_high_win_setup
+
+
+def test_b_signal_has_no_fixed_gap_price():
+    b = _signal("6590", kind=hb.KIND_B)
+    b.close, b.stop_loss_price, b.risk_pct = 100.0, 90.0, 10.0
+    assert b.early_gap_price is None
+    text = TelegramClient(bot_token="", chat_id="").format_high_base_summary([], [b], [], {"6590": "普鴻"}, "2026/12/03")
+    assert "買進隔天開低 ≥ 2% 或收黑 K 實體 ≥ 3% 就停損" in text

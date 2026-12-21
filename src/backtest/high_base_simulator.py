@@ -17,6 +17,9 @@
   2. 盤中最高 ≥ 停利價 → 賣一半（開盤就跳過停利價則以開盤價成交）；同日停損與停利都碰到，保守當作先停損
   3. 賣半後剩餘部位：盤中破停損出（stop），或收盤 < MA10（trail_exit_ma）出（trail_ma10）
   不使用 MA5 減碼；持有上限與資料用完的處理同上
+- early_gap_pct / early_black_pct（需搭配 half_tp_r）：只看買進隔天、且尚未賣半
+  開盤 < 前收 ×（1 − early_gap_pct%）→ 開盤價出（early_gap）；
+  收黑且實體 ≥ 前收 × early_black_pct% → 收盤價出（early_black）
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ SKIP_ENTRY_BELOW_STOP = "entry_below_stop"
 
 @dataclass
 class HighBaseTrade(TradeResult):
-    exit_reason: str = "timeout"  # stop | trail_ma10 | trail_ma20 | weak_close | timeout | open
+    exit_reason: str = "timeout"  # stop | trail_ma10 | trail_ma20 | weak_close | early_gap | early_black | timeout | open
     take_profit_price: Optional[float] = None  # 只有 half_tp_r 模式才有
     entry_type: str = ""
     stop_loss_price: float = 0.0
@@ -87,8 +90,12 @@ def simulate_high_base_trade(
     max_open_ma5_gap_pct: Optional[float] = None,
     weak_close_exit: bool = False,
     half_tp_r: Optional[float] = None,
+    early_gap_pct: Optional[float] = None,
+    early_black_pct: Optional[float] = None,
 ) -> Tuple[Optional[HighBaseTrade], Optional[str], Optional[int]]:
     """回傳 (交易, 略過原因, 出場 index)；交易為 None 時略過原因說明為何沒進場。"""
+    if (early_gap_pct is not None or early_black_pct is not None) and half_tp_r is None:
+        raise ValueError("early_gap_pct / early_black_pct 需搭配 half_tp_r 使用")
     if trail_exit_ma not in TRAIL_EXIT_MAS:
         raise ValueError(f"trail_exit_ma 必須是 {TRAIL_EXIT_MAS} 之一：{trail_exit_ma}")
     trail_ma = getattr(f, trail_exit_ma)
@@ -140,8 +147,12 @@ def simulate_high_base_trade(
         take_profit = entry_price + half_tp_r * (entry_price - stop)
         for d in range(first_check, end + 1):
             o, h, l, c = f.open[d], f.high[d], f.low[d], f.close[d]
+            next_day = half_idx is None and d == entry_idx + 1
             if o <= stop:
                 exit_idx, final_price, exit_reason = d, float(o), "stop"
+                break
+            if next_day and early_gap_pct is not None and o < f.close[d - 1] * (1 - early_gap_pct / 100):
+                exit_idx, final_price, exit_reason = d, float(o), "early_gap"
                 break
             if half_idx is None and o >= take_profit:
                 half_idx, half_price = d, float(o)
@@ -150,6 +161,15 @@ def simulate_high_base_trade(
                 break
             elif half_idx is None and h >= take_profit:
                 half_idx, half_price = d, float(take_profit)
+            if (
+                next_day
+                and half_idx is None
+                and early_black_pct is not None
+                and c < o
+                and (o - c) / f.close[d - 1] * 100 >= early_black_pct
+            ):
+                exit_idx, exit_reason = d, "early_black"
+                break
             if half_idx is not None and not np.isnan(trail_ma[d]) and c < trail_ma[d]:
                 exit_idx, exit_reason = d, f"trail_{trail_exit_ma}"
                 break
