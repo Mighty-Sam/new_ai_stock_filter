@@ -5,6 +5,7 @@
   python scripts/run_accumulation_backtest.py --codes 4198    # 只回測指定個股
   python scripts/run_accumulation_backtest.py --ma60-filter --breakout   # 規則變體
   python scripts/run_accumulation_backtest.py --compare       # 4 種規則組合一次比較
+  python scripts/run_accumulation_backtest.py --control       # 突破進場 vs 不要求吃貨的對照組
   python scripts/run_accumulation_backtest.py --scan          # 掃描今日符合的個股
 """
 
@@ -24,6 +25,7 @@ if str(ROOT) not in sys.path:
 
 from src.backtest.accumulation_backtest import (  # noqa: E402
     COMPARE_CONFIGS,
+    CONTROL_CONFIGS,
     HISTORY_YEARS,
     AccConfig,
     MFE_THRESHOLDS,
@@ -117,7 +119,8 @@ def print_comparison(summaries: dict) -> None:
             (fmt.format(s[key]) if s.get(key) is not None else "-") if s.get("n") else "-"
             for key, _, fmt in COMPARE_COLS
         ]
-        print(config.label.ljust(26 - sum(1 for ch in config.label if ord(ch) > 127)) + "".join(c.rjust(12) for c in cells))
+        width = max(26, len(config.label) + 2)
+        print(config.label.ljust(width - sum(1 for ch in config.label if ord(ch) > 127)) + "".join(c.rjust(12) for c in cells))
     print()
     print("各年扣成本均報酬（筆數）：")
     for config, summary in summaries.items():
@@ -152,6 +155,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ma60-filter", action="store_true", help="只做 MA60 不往下的訊號")
     parser.add_argument("--breakout", action="store_true", help="等收盤突破箱頂且放量才進場")
     parser.add_argument("--compare", action="store_true", help="一次跑 4 種規則組合並比較")
+    parser.add_argument("--control", action="store_true", help="突破進場 vs 任何窄幅箱型突破（不要求吃貨）對照組")
     return parser.parse_args()
 
 
@@ -160,7 +164,12 @@ def main() -> int:
     args = parse_args()
     if args.scan:
         return run_scan(args)
-    configs = COMPARE_CONFIGS if args.compare else (AccConfig(args.ma60_filter, args.breakout),)
+    if args.control:
+        configs = CONTROL_CONFIGS
+    elif args.compare:
+        configs = COMPARE_CONFIGS
+    else:
+        configs = (AccConfig(args.ma60_filter, args.breakout),)
     summaries = run_accumulation_backtest(
         max_workers=args.workers,
         stock_limit=args.limit,

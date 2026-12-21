@@ -32,6 +32,7 @@ EXCURSION_DAYS = 40
 SKIP_LOCKED_LIMIT_UP = "locked_limit_up"
 SKIP_NO_FORWARD_BARS = "no_forward_bars"
 SKIP_ENTRY_BELOW_STOP = "entry_below_stop"
+SKIP_BAD_PRICE = "bad_price"
 
 
 @dataclass
@@ -124,6 +125,8 @@ def simulate_accumulation_trade(
             break
 
     exit_price = float(f.close[exit_idx])
+    if not (entry_price > 0 and exit_price > 0):  # 資料缺值（NaN / 0）不計入
+        return None, SKIP_BAD_PRICE, None
     stock_return = exit_price / entry_price - 1
 
     entry_day, exit_day = f.index[entry_idx], f.index[exit_idx]

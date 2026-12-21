@@ -225,3 +225,26 @@ def test_config_tags_and_paths():
     summary, trades = acc_bt.output_paths(False, "ma60")
     assert summary.name == "accumulation_backtest_summary_ma60_subset.json"
     assert acc_bt.output_paths(True)[0] == acc_bt.SUMMARY_PATH
+
+
+def test_control_group_trades_box_breakout_without_accumulation():
+    # 沒有放量的普通窄幅箱型（窗口量 = 冷門期量），之後放量突破
+    df = make_frame(window_volume=300_000, quiet_volume=300_000, after=[47.0, 49.5, 50.0, 50.5])
+    df.loc[df.index[BASE_LEN + ACC_WINDOW + 1], "volume"] = 1_000_000  # 突破日 ≥ 3× 基期
+    accum, _, _ = backtest_frame("TEST", df, None, *WIDE, config=AccConfig(breakout_entry=True))
+    control, _, _ = backtest_frame(
+        "TEST", df, None, *WIDE, config=AccConfig(breakout_entry=True, require_accumulation=False)
+    )
+    assert not accum
+    assert len(control) == 1
+    assert AccConfig(breakout_entry=True, require_accumulation=False).tag == "control_breakout"
+
+
+def test_skips_trade_with_missing_exit_price():
+    df = make_frame(after=[47.0, 47.2, 47.1])
+    df.loc[df.index[-1], "close"] = np.nan  # 資料結束那根收盤缺值
+    f = AccFrame(df)
+    sig = evaluate_accumulation(f, SIGNAL_IDX, "TEST")
+    trade, skip, _ = simulate_accumulation_trade(f, sig)
+    assert trade is None
+    assert skip == "bad_price"

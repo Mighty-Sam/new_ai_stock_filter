@@ -5,6 +5,8 @@
 - 另算「同流動性門檻的所有股票日」當基準（baseline），比較訊號後的報酬與發動機率是否真的比較高
 - AccConfig 選擇規則變體：ma60_filter（MA60 不往下才算訊號）、breakout_entry（等收盤突破箱頂且放量才進場）；
   多個變體共用同一次資料讀取（--compare）
+- 對照組（require_accumulation=False）：任何價平窄幅箱型都算 setup、不要求先前連續放量，進出場規則相同，
+  用來判斷改善是來自「吃貨」還是只是「放量突破箱型」本身（--control）
 """
 
 from __future__ import annotations
@@ -57,16 +59,26 @@ TRADES_PATH = Path("data/accumulation_backtest_trades.csv")
 class AccConfig:
     ma60_filter: bool = False
     breakout_entry: bool = False
+    require_accumulation: bool = True
 
     @property
     def tag(self) -> Optional[str]:
-        parts = [name for name, on in (("ma60", self.ma60_filter), ("breakout", self.breakout_entry)) if on]
+        parts = [
+            name
+            for name, on in (
+                ("control", not self.require_accumulation),
+                ("ma60", self.ma60_filter),
+                ("breakout", self.breakout_entry),
+            )
+            if on
+        ]
         return "_".join(parts) or None
 
     @property
     def label(self) -> str:
         parts = [name for name, on in (("MA60不往下", self.ma60_filter), ("突破箱頂進場", self.breakout_entry)) if on]
-        return " + ".join(parts) or "原始規則（訊號隔日進場）"
+        label = " + ".join(parts) or "原始規則（訊號隔日進場）"
+        return label if self.require_accumulation else f"對照組：任何窄幅箱型（不要求吃貨）{label}"
 
 
 COMPARE_CONFIGS = (
@@ -74,6 +86,10 @@ COMPARE_CONFIGS = (
     AccConfig(ma60_filter=True),
     AccConfig(breakout_entry=True),
     AccConfig(ma60_filter=True, breakout_entry=True),
+)
+CONTROL_CONFIGS = (
+    AccConfig(breakout_entry=True),
+    AccConfig(breakout_entry=True, require_accumulation=False),
 )
 
 
@@ -209,9 +225,10 @@ def backtest_frame(
                 setup = None
                 continue
 
-        if day < start_date or not f.passes[i]:
+        mask = f.passes if config.require_accumulation else f.box_only
+        if day < start_date or not mask[i]:
             continue
-        signal = evaluate_accumulation(f, i, stock_code=stock_code)
+        signal = evaluate_accumulation(f, i, stock_code=stock_code, require_volume=config.require_accumulation)
         if signal is None:
             continue
         if config.ma60_filter and (signal.ma60_slope_pct is None or signal.ma60_slope_pct < 0):

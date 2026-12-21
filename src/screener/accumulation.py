@@ -118,13 +118,17 @@ class AccFrame:
         rolling_high = df["high"].astype(float).rolling(ACC_HIGH_LOOKBACK, min_periods=ACC_WINDOW).max()
         self.pos_vs_high_pct = ((close / rolling_high - 1) * 100).to_numpy()
 
-        self.passes = (
-            (self.vol_ratio >= ACC_MIN_VOL_RATIO)
-            & (self.active_days >= ACC_MIN_ACTIVE_DAYS)
-            & (np.abs(self.price_change_pct) <= ACC_MAX_PRICE_CHANGE_PCT)
+        # 只看價平窄幅 + 流動性（不要求放量），供回測對照組使用
+        self.box_only = (
+            (np.abs(self.price_change_pct) <= ACC_MAX_PRICE_CHANGE_PCT)
             & (self.range_pct <= ACC_MAX_RANGE_PCT)
             & (self.window_avg >= ACC_MIN_WINDOW_AVG_SHARES)
             & ~np.isnan(self.base_avg)
+        )
+        self.passes = (
+            self.box_only
+            & (self.vol_ratio >= ACC_MIN_VOL_RATIO)
+            & (self.active_days >= ACC_MIN_ACTIVE_DAYS)
         )
 
     def __len__(self) -> int:
@@ -135,9 +139,15 @@ def _opt(value: float) -> Optional[float]:
     return None if np.isnan(value) else round(float(value), 2)
 
 
-def evaluate_accumulation(f: AccFrame, idx: int, stock_code: str = "") -> Optional[AccumulationSignal]:
-    """第 idx 根 K 棒是否為量增價平吃貨訊號。"""
-    if idx < ACC_MIN_BARS - 1 or idx >= len(f) or not f.passes[idx]:
+def evaluate_accumulation(
+    f: AccFrame,
+    idx: int,
+    stock_code: str = "",
+    require_volume: bool = True,
+) -> Optional[AccumulationSignal]:
+    """第 idx 根 K 棒是否為量增價平吃貨訊號。require_volume=False 只看價平窄幅（回測對照組）。"""
+    mask = f.passes if require_volume else f.box_only
+    if idx < ACC_MIN_BARS - 1 or idx >= len(f) or not mask[idx]:
         return None
 
     window_lots = f.window_avg[idx] / SHARES_PER_LOT
