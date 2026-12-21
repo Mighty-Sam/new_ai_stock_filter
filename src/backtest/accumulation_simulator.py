@@ -1,0 +1,167 @@
+"""量增價平吃貨 交易模擬。
+
+進場：訊號日 T → T+1 開盤買進；T+1 一字漲停（開=高=低且開盤漲幅 ≥ 9.5%）買不到 → 放棄
+出場（皆以收盤判斷、以收盤價成交）：
+1. 收盤 < 箱型低點 ×（1 − ACC_STOP_BUFFER_PCT%）→ 停損（stop）
+2. 收盤曾 ≥ 買價 ×（1 + ACC_TRAIL_ARM_PCT%）後，收盤 < MA10 → 移動停利（trail_ma10）
+3. 持有滿 max_hold_days → 收盤出（timeout）；資料用完仍持有 → 以最後收盤估值（open）
+
+另外記錄與出場規則無關的固定天期報酬（買價 → 第 N 根收盤）與 40 日內最大漲幅 / 最大跌幅，
+用來衡量「吃貨後有沒有發動」，不受停損停利參數影響。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Tuple
+
+import pandas as pd
+
+from src.backtest.trade_simulator import TradeResult, _to_date
+from src.screener.accumulation import AccFrame, AccumulationSignal
+
+MAX_HOLD_DAYS = 40
+ACC_STOP_BUFFER_PCT = 3.0
+ACC_TRAIL_ARM_PCT = 15.0
+LIMIT_UP_PCT = 9.5
+FORWARD_HORIZONS = (5, 10, 20, 40)
+EXCURSION_DAYS = 40
+
+SKIP_LOCKED_LIMIT_UP = "locked_limit_up"
+SKIP_NO_FORWARD_BARS = "no_forward_bars"
+SKIP_ENTRY_BELOW_STOP = "entry_below_stop"
+
+
+@dataclass
+class AccumulationTrade(TradeResult):
+    exit_reason: str = "timeout"  # stop | trail_ma10 | timeout | open
+    stop_loss_price: float = 0.0
+    box_high: float = 0.0
+    box_low: float = 0.0
+    vol_ratio: float = 0.0
+    active_days: int = 0
+    window_avg_lots: float = 0.0
+    base_avg_lots: float = 0.0
+    price_change_pct: float = 0.0
+    range_pct: float = 0.0
+    close_pos: float = 0.0
+    prior_ret_pct: Optional[float] = None
+    pos_vs_high_pct: Optional[float] = None
+    fwd_returns: Dict[int, Optional[float]] = field(default_factory=dict)
+    mfe_pct: Optional[float] = None  # 40 日內最高價相對買價
+    mae_pct: Optional[float] = None  # 40 日內最低價相對買價
+
+    @property
+    def is_open(self) -> bool:
+        return self.exit_reason == "open"
+
+
+def is_locked_limit_up(f: AccFrame, idx: int, limit_pct: float = LIMIT_UP_PCT) -> bool:
+    prev = f.prev_close[idx]
+    if not prev > 0:
+        return False
+    return bool(f.high[idx] == f.low[idx] and (f.open[idx] / prev - 1) * 100 >= limit_pct)
+
+
+def _bench_price(benchmark_df: Optional[pd.DataFrame], day: pd.Timestamp, column: str) -> Optional[float]:
+    if benchmark_df is None or benchmark_df.empty:
+        return None
+    eligible = benchmark_df.loc[: pd.Timestamp(day)]
+    if eligible.empty:
+        return None
+    value = float(eligible.iloc[-1][column])
+    return value if value > 0 else None
+
+
+def _pct(value: float, base: float) -> float:
+    return round((value / base - 1) * 100, 2)
+
+
+def simulate_accumulation_trade(
+    f: AccFrame,
+    signal: AccumulationSignal,
+    benchmark_df: Optional[pd.DataFrame] = None,
+    max_hold_days: int = MAX_HOLD_DAYS,
+    stop_buffer_pct: float = ACC_STOP_BUFFER_PCT,
+    trail_arm_pct: float = ACC_TRAIL_ARM_PCT,
+) -> Tuple[Optional[AccumulationTrade], Optional[str], Optional[int]]:
+    """回傳 (交易, 略過原因, 出場 index)；交易為 None 時略過原因說明為何沒進場。"""
+    sig_idx = f.index.get_loc(signal.signal_date)
+    last_bar = len(f) - 1
+    entry_idx = sig_idx + 1
+    if entry_idx > last_bar:
+        return None, SKIP_NO_FORWARD_BARS, None
+    if is_locked_limit_up(f, entry_idx):
+        return None, SKIP_LOCKED_LIMIT_UP, None
+
+    entry_price = float(f.open[entry_idx])
+    stop_price = signal.box_low * (1 - stop_buffer_pct / 100)
+    if entry_price <= stop_price:
+        return None, SKIP_ENTRY_BELOW_STOP, None
+    arm_price = entry_price * (1 + trail_arm_pct / 100)
+
+    final_idx = min(entry_idx + max_hold_days - 1, last_bar)
+    exit_idx, exit_reason = final_idx, "timeout" if final_idx == entry_idx + max_hold_days - 1 else "open"
+    armed = False
+    for i in range(entry_idx, final_idx + 1):
+        close = f.close[i]
+        if close < stop_price:
+            exit_idx, exit_reason = i, "stop"
+            break
+        if close >= arm_price:
+            armed = True
+        if armed and close < f.ma10[i]:
+            exit_idx, exit_reason = i, "trail_ma10"
+            break
+
+    exit_price = float(f.close[exit_idx])
+    stock_return = exit_price / entry_price - 1
+
+    entry_day, exit_day = f.index[entry_idx], f.index[exit_idx]
+    bench_in = _bench_price(benchmark_df, entry_day, "open")
+    bench_out = _bench_price(benchmark_df, exit_day, "close")
+    bench_return = (bench_out / bench_in - 1) if bench_in and bench_out else 0.0
+    alpha = stock_return - bench_return
+
+    fwd: Dict[int, Optional[float]] = {}
+    for n in FORWARD_HORIZONS:
+        j = entry_idx + n - 1
+        fwd[n] = _pct(f.close[j], entry_price) if j <= last_bar else None
+    exc_end = entry_idx + EXCURSION_DAYS - 1
+    if exc_end <= last_bar:
+        mfe = _pct(f.high[entry_idx : exc_end + 1].max(), entry_price)
+        mae = _pct(f.low[entry_idx : exc_end + 1].min(), entry_price)
+    else:
+        mfe = mae = None
+
+    trade = AccumulationTrade(
+        stock_code=signal.stock_code,
+        signal_date=_to_date(signal.signal_date),
+        entry_date=_to_date(entry_day),
+        entry_price=round(entry_price, 4),
+        exit_date=_to_date(exit_day),
+        exit_price=round(exit_price, 4),
+        hold_days=exit_idx - entry_idx + 1,
+        return_pct=round(stock_return * 100, 2),
+        benchmark_return_pct=round(bench_return * 100, 2),
+        alpha_pct=round(alpha * 100, 2),
+        is_win=stock_return > 0,
+        beat_benchmark=alpha > 0,
+        exit_reason=exit_reason,
+        stop_loss_price=round(stop_price, 4),
+        box_high=signal.box_high,
+        box_low=signal.box_low,
+        vol_ratio=signal.vol_ratio,
+        active_days=signal.active_days,
+        window_avg_lots=signal.window_avg_lots,
+        base_avg_lots=signal.base_avg_lots,
+        price_change_pct=signal.price_change_pct,
+        range_pct=signal.range_pct,
+        close_pos=signal.close_pos,
+        prior_ret_pct=signal.prior_ret_pct,
+        pos_vs_high_pct=signal.pos_vs_high_pct,
+        fwd_returns=fwd,
+        mfe_pct=mfe,
+        mae_pct=mae,
+    )
+    return trade, None, exit_idx

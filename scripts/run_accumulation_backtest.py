@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""量增價平吃貨：歷史回測 / 今日掃描 CLI。
+
+  python scripts/run_accumulation_backtest.py                 # 近 5 年全市場回測
+  python scripts/run_accumulation_backtest.py --codes 4198    # 只回測指定個股
+  python scripts/run_accumulation_backtest.py --scan          # 掃描今日符合的個股
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from datetime import date
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.backtest.accumulation_backtest import (  # noqa: E402
+    HISTORY_YEARS,
+    MFE_THRESHOLDS,
+    SUMMARY_PATH,
+    TRADES_PATH,
+    run_accumulation_backtest,
+)
+from src.backtest.accumulation_simulator import FORWARD_HORIZONS, MAX_HOLD_DAYS  # noqa: E402
+from src.data.stock_list import get_stock_list  # noqa: E402
+from src.screener.accumulation import scan_accumulation  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+
+def _fmt(value, suffix: str = "%") -> str:
+    if value is None:
+        return "-"
+    return f"{value:+.2f}{suffix}" if suffix == "%" else f"{value}{suffix}"
+
+
+def format_group(name: str, s: dict) -> str:
+    if not s.get("n"):
+        return f"{name}：無交易"
+    fwd = " ".join(
+        f"{h}日 {_fmt(s.get(f'fwd{h}_avg_pct'))}/{s.get(f'fwd{h}_win_rate', '-')}%" for h in FORWARD_HORIZONS
+    )
+    mfe = " ".join(f"≥{t}% {s.get(f'mfe40_ge_{t}_rate', '-')}%" for t in MFE_THRESHOLDS)
+    return (
+        f"{name}（n={s['n']}）\n"
+        f"    出場規則：勝率 {s['win_rate']}% | 均報酬 {_fmt(s['avg_return_pct'])}"
+        f"（扣成本 {_fmt(s['avg_return_net_pct'])}）| 中位數 {_fmt(s['median_return_pct'])}"
+        f" | 均賺 {_fmt(s['avg_win_pct'])} / 均賠 {_fmt(s['avg_loss_pct'])}"
+        f" | PF {s['profit_factor']} | 均持有 {s['avg_hold_days']} 日 | 贏0050 {s['beat_0050_rate']}%\n"
+        f"    固定天期 均報酬/勝率：{fwd}\n"
+        f"    40 日內最大漲幅：{mfe}"
+    )
+
+
+def print_summary(summary: dict) -> None:
+    print()
+    print("=== 量增價平吃貨 歷史回測 ===")
+    print(
+        f"期間 {summary['window'][0]} ~ {summary['window'][1]}，"
+        f"{summary['stocks_with_data']}/{summary['stocks_scanned']} 檔有資料，"
+        f"最長持有 {summary['max_hold_days']} 日"
+    )
+    b = summary["baseline"]
+    if b.get("stock_days"):
+        mfe = " ".join(f"≥{t}% {b.get(f'mfe40_ge_{t}_rate')}%" for t in MFE_THRESHOLDS)
+        print(
+            f"基準（所有均量 ≥ 200 張的股票日，n={b['stock_days']:,}）："
+            f"20日 {_fmt(b.get('fwd20_avg_pct'))}/{b.get('fwd20_win_rate')}% | 40 日內最大漲幅 {mfe}"
+        )
+    print()
+    for name, s in summary["groups"].items():
+        print(format_group(name, s))
+    print()
+    print("--- 逐年 ---")
+    for year, s in summary["by_year"].items():
+        print(format_group(year, s))
+    print()
+    print(f"出場原因：{summary['exit_reasons']}")
+    print(f"略過：{summary['skipped']}")
+    if summary["open_positions"]:
+        print(f"仍持有 {len(summary['open_positions'])} 筆：")
+        for p in summary["open_positions"]:
+            print(f"  {p['stock_code']} 訊號 {p['signal_date']} 買 {p['entry_price']:g} → 目前 {_fmt(p['mark_return_pct'])}")
+    print()
+    print(f"明細：{summary.get('trades_path', TRADES_PATH)}")
+    print(f"摘要：{summary.get('summary_path', SUMMARY_PATH)}")
+
+
+def run_scan(args: argparse.Namespace) -> int:
+    output = scan_accumulation(max_workers=args.workers, stock_limit=args.limit, trading_day=True)
+    names = get_stock_list()
+    print()
+    print(f"=== 量增價平吃貨 今日掃描（{output.scan_date}）：{len(output.results)} 檔 ===")
+    for r in output.results:
+        print(f"{r.stock_code} {names.get(r.stock_code, '')} 收 {r.close:g}（訊號日 {r.signal_date.date()}）")
+        for note in r.review_notes:
+            print(f"    {note}")
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="量增價平吃貨 回測 / 掃描")
+    parser.add_argument("--scan", action="store_true", help="掃描今日符合的個股（不跑回測）")
+    parser.add_argument("--limit", type=int, default=None, help="限制檔數（測試用）")
+    parser.add_argument("--codes", type=str, default=None, help="只回測指定代號，逗號分隔")
+    parser.add_argument("--workers", type=int, default=8, help="平行執行緒數")
+    parser.add_argument("--years", type=int, default=HISTORY_YEARS, help="回測年數")
+    parser.add_argument("--from", dest="from_date", type=date.fromisoformat, default=None, help="起始日 YYYY-MM-DD")
+    parser.add_argument("--to", dest="to_date", type=date.fromisoformat, default=None, help="結束日 YYYY-MM-DD")
+    parser.add_argument("--max-hold", type=int, default=MAX_HOLD_DAYS, help="最長持有交易日")
+    return parser.parse_args()
+
+
+def main() -> int:
+    load_dotenv()
+    args = parse_args()
+    if args.scan:
+        return run_scan(args)
+    summary = run_accumulation_backtest(
+        max_workers=args.workers,
+        stock_limit=args.limit,
+        codes=args.codes.split(",") if args.codes else None,
+        history_years=args.years,
+        start_date=args.from_date,
+        end_date=args.to_date,
+        max_hold_days=args.max_hold,
+    )
+    print_summary(summary)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

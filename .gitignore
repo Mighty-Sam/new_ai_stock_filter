@@ -34,3 +34,5 @@ data/market_cap.json
 data/shareholding.json
 *.png
 .DS_Store
+data/accumulation_backtest_*.json
+data/accumulation_backtest_*.csv
