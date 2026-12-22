@@ -7,6 +7,8 @@
   多個變體共用同一次資料讀取（--compare）
 - 對照組（require_accumulation=False）：任何價平窄幅箱型都算 setup、不要求先前連續放量，進出場規則相同，
   用來判斷改善是來自「吃貨」還是只是「放量突破箱型」本身（--control）
+- 突破進場過濾（--entry-filters）：max_entry_gap_pct 開盤高於箱頂超過此 % 不追；
+  max_breakout_vol_x 突破日量超過吃貨窗口均量此倍數（爆量）不追；被略過的突破同樣用掉該次 setup
 """
 
 from __future__ import annotations
@@ -36,10 +38,12 @@ from src.data.price_fetcher import PriceFetcher, _load_price_cache, _save_price_
 from src.data.stock_list import get_stock_list
 from src.screener.accumulation import (
     ACC_BREAKOUT_WAIT_DAYS,
+    ACC_WINDOW,
     ACC_MIN_BARS,
     ACC_MIN_WINDOW_AVG_SHARES,
     AccFrame,
     AccumulationSignal,
+    breakout_volume_x,
     evaluate_accumulation,
     is_breakout,
 )
@@ -58,6 +62,8 @@ class AccConfig:
     ma60_filter: bool = False
     breakout_entry: bool = False
     require_accumulation: bool = True
+    max_entry_gap_pct: Optional[float] = None
+    max_breakout_vol_x: Optional[float] = None
 
     @property
     def tag(self) -> Optional[str]:
@@ -70,11 +76,19 @@ class AccConfig:
             )
             if on
         ]
+        if self.max_entry_gap_pct is not None:
+            parts.append(f"gap{self.max_entry_gap_pct:g}")
+        if self.max_breakout_vol_x is not None:
+            parts.append(f"vol{self.max_breakout_vol_x:g}")
         return "_".join(parts) or None
 
     @property
     def label(self) -> str:
         parts = [name for name, on in (("MA60不往下", self.ma60_filter), ("突破箱頂進場", self.breakout_entry)) if on]
+        if self.max_entry_gap_pct is not None:
+            parts.append(f"不追高>{self.max_entry_gap_pct:g}%")
+        if self.max_breakout_vol_x is not None:
+            parts.append(f"不追爆量>{self.max_breakout_vol_x:g}×")
         label = " + ".join(parts) or "原始規則（訊號隔日進場）"
         return label if self.require_accumulation else f"對照組：任何窄幅箱型（不要求吃貨）{label}"
 
@@ -88,6 +102,21 @@ COMPARE_CONFIGS = (
 CONTROL_CONFIGS = (
     AccConfig(breakout_entry=True),
     AccConfig(breakout_entry=True, require_accumulation=False),
+)
+ENTRY_GAP_PCT = 8.0
+BREAKOUT_VOL_X = 4.0
+ENTRY_FILTER_CONFIGS = (
+    AccConfig(breakout_entry=True),
+    AccConfig(breakout_entry=True, max_entry_gap_pct=ENTRY_GAP_PCT),
+    AccConfig(breakout_entry=True, max_breakout_vol_x=BREAKOUT_VOL_X),
+    AccConfig(breakout_entry=True, max_entry_gap_pct=ENTRY_GAP_PCT, max_breakout_vol_x=BREAKOUT_VOL_X),
+    AccConfig(breakout_entry=True, require_accumulation=False),
+    AccConfig(
+        breakout_entry=True,
+        require_accumulation=False,
+        max_entry_gap_pct=ENTRY_GAP_PCT,
+        max_breakout_vol_x=BREAKOUT_VOL_X,
+    ),
 )
 
 
@@ -183,6 +212,8 @@ def backtest_frame(
 
     breakout_entry：吃貨訊號（setup）出現後，ACC_BREAKOUT_WAIT_DAYS 根內收盤突破箱頂且放量才進場（is_breakout）；
     等待期間又出現新的吃貨訊號就改用新的箱型（箱型隨吃貨延續而更新）。
+    突破後（不論是否進場）新的吃貨窗口不能包含突破那根，與每日推播 accumulation_state 相同；
+    否則略過爆量突破後，隔天窗口仍含爆量 K 棒，又會立刻形成新 setup 追高進場。
     """
     f = frame if frame is not None else AccFrame(df)
     trades: List[AccumulationTrade] = []
@@ -190,11 +221,17 @@ def backtest_frame(
     busy_until = -1
     setup: Optional[AccumulationSignal] = None
     setup_idx = -1
+    last_breakout = -ACC_WINDOW - 1
 
     def take(signal: AccumulationSignal, trigger_idx: Optional[int]) -> None:
         nonlocal busy_until
         trade, skip_reason, exit_idx = simulate_accumulation_trade(
-            f, signal, benchmark_df, max_hold_days=max_hold_days, trigger_idx=trigger_idx
+            f,
+            signal,
+            benchmark_df,
+            max_hold_days=max_hold_days,
+            trigger_idx=trigger_idx,
+            max_entry_gap_pct=config.max_entry_gap_pct,
         )
         if trade is None:
             skipped[skip_reason] += 1
@@ -214,12 +251,19 @@ def backtest_frame(
                 skipped["no_breakout"] += 1
                 setup = None
             elif is_breakout(f, i, setup):
-                take(setup, trigger_idx=i)
+                vol_x = config.max_breakout_vol_x
+                if vol_x is not None and breakout_volume_x(f, i, setup) > vol_x:
+                    skipped["climax_volume"] += 1
+                else:
+                    take(setup, trigger_idx=i)
                 setup = None
+                last_breakout = i
                 continue
 
         mask = f.passes if config.require_accumulation else f.box_only
         if day < start_date or not mask[i]:
+            continue
+        if config.breakout_entry and i - last_breakout < ACC_WINDOW:
             continue
         signal = evaluate_accumulation(f, i, stock_code=stock_code, require_volume=config.require_accumulation)
         if signal is None:

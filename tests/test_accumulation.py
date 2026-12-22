@@ -301,3 +301,62 @@ def test_telegram_summary_lists_breakouts_and_watching():
     assert "3 檔資料未更新" in text
     empty = TelegramClient("t", "c").format_accumulation_summary([], [], {}, "2026/12/21")
     assert "今日無突破個股" in empty and "參考出場" not in empty
+
+
+# ---------------------------------------------------------------- 不追高 / 不追爆量
+
+
+def _breakout_frame(next_open: float, breakout_volume: float) -> pd.DataFrame:
+    # 窗口均量 400 張；突破日收 49.5，隔日開盤 next_open
+    df = make_frame(after=[47.0, 49.5, 50.0, 50.5, 51.0])
+    b = df.index[BASE_LEN + ACC_WINDOW + 1]
+    df.loc[b, "volume"] = breakout_volume
+    nxt = df.index[BASE_LEN + ACC_WINDOW + 2]
+    df.loc[nxt, "open"] = next_open
+    df.loc[nxt, "high"] = max(df.loc[nxt, "high"], next_open)
+    return df
+
+
+def test_no_chase_skips_gap_above_box():
+    df = _breakout_frame(next_open=53.0, breakout_volume=400_000)  # 箱頂約 47.6，開盤高 11%
+    cfg = AccConfig(breakout_entry=True, max_entry_gap_pct=8.0)
+    trades, skipped, _ = backtest_frame("TEST", df, None, *WIDE, config=cfg)
+    assert not trades
+    assert skipped["chase_gap"] == 1
+    plain, _, _ = backtest_frame("TEST", df, None, *WIDE, config=AccConfig(breakout_entry=True))
+    assert len(plain) == 1
+
+
+def test_no_chase_allows_small_gap():
+    df = _breakout_frame(next_open=49.6, breakout_volume=400_000)  # 約 +4%
+    cfg = AccConfig(breakout_entry=True, max_entry_gap_pct=8.0)
+    trades, _, _ = backtest_frame("TEST", df, None, *WIDE, config=cfg)
+    assert len(trades) == 1
+
+
+def test_no_climax_skips_huge_breakout_volume():
+    df = _breakout_frame(next_open=49.6, breakout_volume=2_000_000)  # 5× 窗口均量
+    cfg = AccConfig(breakout_entry=True, max_breakout_vol_x=4.0)
+    trades, skipped, _ = backtest_frame("TEST", df, None, *WIDE, config=cfg)
+    assert not trades
+    assert skipped["climax_volume"] == 1
+    # 略過的突破同樣用掉 setup，之後不會再用同一個箱型進場
+    assert skipped["breakout_pending"] == 0
+
+
+def test_entry_filter_tags():
+    cfg = AccConfig(breakout_entry=True, max_entry_gap_pct=8.0, max_breakout_vol_x=4.0)
+    assert cfg.tag == "breakout_gap8_vol4"
+    assert "不追高>8%" in cfg.label and "不追爆量>4×" in cfg.label
+    ctrl = AccConfig(breakout_entry=True, require_accumulation=False, max_entry_gap_pct=8.0, max_breakout_vol_x=4.0)
+    assert ctrl.tag == "control_breakout_gap8_vol4"
+
+
+def test_every_preset_config_has_label_and_tag():
+    from src.backtest.accumulation_backtest import COMPARE_CONFIGS, CONTROL_CONFIGS, ENTRY_FILTER_CONFIGS
+
+    configs = set(COMPARE_CONFIGS + CONTROL_CONFIGS + ENTRY_FILTER_CONFIGS)
+    labels = {c.label for c in configs}
+    tags = {c.tag for c in configs}
+    assert len(labels) == len(configs) and len(tags) == len(configs)
+    assert AccConfig(breakout_entry=True, max_breakout_vol_x=4.0).tag == "breakout_vol4"

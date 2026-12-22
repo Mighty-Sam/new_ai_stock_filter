@@ -209,6 +209,12 @@ def stop_loss_price(setup: AccumulationSignal) -> float:
     return setup.box_low * (1 - ACC_STOP_BUFFER_PCT / 100)
 
 
+def breakout_volume_x(f: AccFrame, idx: int, setup: AccumulationSignal) -> float:
+    """突破日成交量 ÷ 吃貨窗口均量（> 數倍代表爆量）。"""
+    window_shares = max(setup.window_avg_lots * SHARES_PER_LOT, _BASE_FLOOR_SHARES)
+    return float(f.volume[idx]) / window_shares
+
+
 def is_breakout(f: AccFrame, idx: int, setup: AccumulationSignal) -> bool:
     """收盤突破吃貨箱頂，且當日量 ≥ 基期均量 × ACC_BREAKOUT_VOL_RATIO。"""
     base_shares = max(setup.base_avg_lots * SHARES_PER_LOT, _BASE_FLOOR_SHARES)

@@ -6,6 +6,7 @@
   python scripts/run_accumulation_backtest.py --ma60-filter --breakout   # 規則變體
   python scripts/run_accumulation_backtest.py --compare       # 4 種規則組合一次比較
   python scripts/run_accumulation_backtest.py --control       # 突破進場 vs 不要求吃貨的對照組
+  python scripts/run_accumulation_backtest.py --entry-filters # 突破進場 ± 不追高 / 不追爆量，含對照組
   python scripts/run_accumulation_backtest.py --scan          # 掃描今日符合的個股
 """
 
@@ -26,6 +27,7 @@ if str(ROOT) not in sys.path:
 from src.backtest.accumulation_backtest import (  # noqa: E402
     COMPARE_CONFIGS,
     CONTROL_CONFIGS,
+    ENTRY_FILTER_CONFIGS,
     HISTORY_YEARS,
     AccConfig,
     MFE_THRESHOLDS,
@@ -163,6 +165,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--breakout", action="store_true", help="等收盤突破箱頂且放量才進場")
     parser.add_argument("--compare", action="store_true", help="一次跑 4 種規則組合並比較")
     parser.add_argument("--control", action="store_true", help="突破進場 vs 任何窄幅箱型突破（不要求吃貨）對照組")
+    parser.add_argument(
+        "--entry-filters", action="store_true", help="突破進場 ± 不追高（開盤 > 箱頂 8%）/ 不追爆量（> 4×），含對照組"
+    )
     return parser.parse_args()
 
 
@@ -171,7 +176,9 @@ def main() -> int:
     args = parse_args()
     if args.scan:
         return run_scan(args)
-    if args.control:
+    if args.entry_filters:
+        configs = ENTRY_FILTER_CONFIGS
+    elif args.control:
         configs = CONTROL_CONFIGS
     elif args.compare:
         configs = COMPARE_CONFIGS

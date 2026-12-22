@@ -37,6 +37,7 @@ SKIP_LOCKED_LIMIT_UP = "locked_limit_up"
 SKIP_NO_FORWARD_BARS = "no_forward_bars"
 SKIP_ENTRY_BELOW_STOP = "entry_below_stop"
 SKIP_BAD_PRICE = "bad_price"
+SKIP_CHASE_GAP = "chase_gap"
 
 
 @dataclass
@@ -94,10 +95,12 @@ def simulate_accumulation_trade(
     stop_buffer_pct: float = ACC_STOP_BUFFER_PCT,
     trail_arm_pct: float = ACC_TRAIL_ARM_PCT,
     trigger_idx: Optional[int] = None,
+    max_entry_gap_pct: Optional[float] = None,
 ) -> Tuple[Optional[AccumulationTrade], Optional[str], Optional[int]]:
     """回傳 (交易, 略過原因, 出場 index)；交易為 None 時略過原因說明為何沒進場。
 
     trigger_idx：觸發進場的 K 棒（預設為吃貨訊號日本身），於下一根開盤買進。
+    max_entry_gap_pct：買進開盤價高於箱頂超過此 % 就不買（不追高）。
     """
     setup_idx = f.index.get_loc(signal.signal_date)
     sig_idx = setup_idx if trigger_idx is None else trigger_idx
@@ -109,6 +112,8 @@ def simulate_accumulation_trade(
         return None, SKIP_LOCKED_LIMIT_UP, None
 
     entry_price = float(f.open[entry_idx])
+    if max_entry_gap_pct is not None and entry_price > signal.box_high * (1 + max_entry_gap_pct / 100):
+        return None, SKIP_CHASE_GAP, None
     stop_price = signal.box_low * (1 - stop_buffer_pct / 100)
     if entry_price <= stop_price:
         return None, SKIP_ENTRY_BELOW_STOP, None
