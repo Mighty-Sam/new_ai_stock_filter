@@ -17,7 +17,13 @@ from src.data.institutional import InstitutionalFlow, format_chip_line
 from src.data.stock_metadata import StockMetadata, lookup_metadata
 from src.screener.grading import GradedScreenResult
 from src.screener.grading import format_a_source_badge
-from src.screener.accumulation import ACC_EXIT_RULE_TEXT, ACC_NOTE, AccumulationAlert
+from src.screener.accumulation import (
+    ACC_CLIMAX_VOL_X,
+    ACC_EXIT_RULE_TEXT,
+    ACC_MAX_ENTRY_GAP_PCT,
+    ACC_NOTE,
+    AccumulationAlert,
+)
 from src.screener.cyber_pqc_universe import THEME_LABEL
 from src.screener.high_base import (
     EXIT_RULE_TEXT,
@@ -1124,7 +1130,10 @@ class TelegramClient:
         s = alert.setup
         name = stock_names.get(alert.stock_code, "")
         if alert.is_breakout:
-            head = f"   收盤 {alert.close:.2f} 突破箱頂 {s.box_high:.2f} | 量 {alert.volume_lots:,.0f} 張"
+            head = (
+                f"   收盤 {alert.close:.2f} 突破箱頂 {s.box_high:.2f} | 量 {alert.volume_lots:,.0f} 張"
+                f"（吃貨均量 {alert.breakout_volume_x:.1f}×）"
+            )
         else:
             flag = "（⚠️ 跌破箱底）" if alert.below_box else ""
             head = f"   收盤 {alert.close:.2f} | 箱型 {s.box_low:.2f}～{s.box_high:.2f}{flag}"
@@ -1137,6 +1146,11 @@ class TelegramClient:
         ]
         if alert.is_breakout:
             lines.append(f"   停損：收盤跌破 {alert.stop_loss_price:.2f}（箱底 −3%）")
+            lines.append(
+                f"   不追高：明日開盤 > {alert.max_chase_price:.2f}（箱頂 +{ACC_MAX_ENTRY_GAP_PCT:g}%）不追"
+            )
+            if alert.is_climax:
+                lines.append(f"   ⚠️ 爆量突破（>{ACC_CLIMAX_VOL_X:g}× 吃貨均量），回測此類平均較弱")
         flow = (chip_flows or {}).get(alert.stock_code)
         if flow is not None and alert.is_breakout:
             lines.append(format_chip_line(flow))

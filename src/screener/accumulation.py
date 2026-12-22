@@ -63,6 +63,11 @@ ACC_TRAIL_ARM_PCT = 15.0  # 收盤曾漲到買價 + 此% 後，收盤跌破 MA10
 ACC_MAX_HOLD_DAYS = 40
 _STATE_LOOKBACK = 80  # 每日判斷狀態時往回重播的 K 棒數
 
+# 突破進場提醒（推播只提醒、不過濾）：回測加上這兩條，均報酬 +2.6% → +3.0%/筆、逐年都轉正，
+# 但對照組也同樣改善，且門檻是事後挑的，證據偏弱。
+ACC_MAX_ENTRY_GAP_PCT = 8.0  # 明日開盤高於箱頂超過此 % 不追
+ACC_CLIMAX_VOL_X = 4.0  # 突破日量 > 吃貨窗口均量此倍數＝爆量
+
 ACC_NOTE = (
     "觀察名單，非買進訊號。回測 2021/12–2026/12 吃貨後放量突破 n=251："
     "勝率 56%、扣成本均 +2.6%/筆；2022、2025、2026 約打平"
@@ -246,6 +251,20 @@ class AccumulationAlert:
         return self.close < self.setup.box_low
 
     @property
+    def breakout_volume_x(self) -> float:
+        """今日量 ÷ 吃貨窗口均量（與 breakout_volume_x() 相同口徑）。"""
+        return self.volume_lots * SHARES_PER_LOT / max(self.setup.window_avg_lots * SHARES_PER_LOT, _BASE_FLOOR_SHARES)
+
+    @property
+    def is_climax(self) -> bool:
+        return self.is_breakout and self.breakout_volume_x > ACC_CLIMAX_VOL_X
+
+    @property
+    def max_chase_price(self) -> float:
+        """明日開盤高於此價（箱頂 + ACC_MAX_ENTRY_GAP_PCT%）不追。"""
+        return self.setup.box_high * (1 + ACC_MAX_ENTRY_GAP_PCT / 100)
+
+    @property
     def review_notes(self) -> List[str]:
         s = self.setup
         notes = [
@@ -253,7 +272,12 @@ class AccumulationAlert:
             f"箱型 {s.box_low:.2f}～{s.box_high:.2f}（{s.range_pct:.1f}%）",
         ]
         if self.is_breakout:
-            notes.append(f"今日收 {self.close:.2f} 突破箱頂，量 {self.volume_lots:,.0f} 張")
+            notes.append(
+                f"今日收 {self.close:.2f} 突破箱頂，量 {self.volume_lots:,.0f} 張（吃貨均量 {self.breakout_volume_x:.1f}×）"
+            )
+            if self.is_climax:
+                notes.append(f"⚠️ 爆量突破（>{ACC_CLIMAX_VOL_X:g}× 吃貨均量）")
+            notes.append(f"不追高：明日開盤 > {self.max_chase_price:.2f}（箱頂 +{ACC_MAX_ENTRY_GAP_PCT:g}%）不追")
         notes.append(f"停損：收盤跌破 {self.stop_loss_price:.2f}")
         return notes
 

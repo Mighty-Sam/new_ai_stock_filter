@@ -38,6 +38,8 @@ from src.data.price_fetcher import PriceFetcher, _load_price_cache, _save_price_
 from src.data.stock_list import get_stock_list
 from src.screener.accumulation import (
     ACC_BREAKOUT_WAIT_DAYS,
+    ACC_CLIMAX_VOL_X,
+    ACC_MAX_ENTRY_GAP_PCT,
     ACC_WINDOW,
     ACC_MIN_BARS,
     ACC_MIN_WINDOW_AVG_SHARES,
@@ -103,8 +105,8 @@ CONTROL_CONFIGS = (
     AccConfig(breakout_entry=True),
     AccConfig(breakout_entry=True, require_accumulation=False),
 )
-ENTRY_GAP_PCT = 8.0
-BREAKOUT_VOL_X = 4.0
+ENTRY_GAP_PCT = ACC_MAX_ENTRY_GAP_PCT
+BREAKOUT_VOL_X = ACC_CLIMAX_VOL_X
 ENTRY_FILTER_CONFIGS = (
     AccConfig(breakout_entry=True),
     AccConfig(breakout_entry=True, max_entry_gap_pct=ENTRY_GAP_PCT),

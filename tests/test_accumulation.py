@@ -360,3 +360,21 @@ def test_every_preset_config_has_label_and_tag():
     tags = {c.tag for c in configs}
     assert len(labels) == len(configs) and len(tags) == len(configs)
     assert AccConfig(breakout_entry=True, max_breakout_vol_x=4.0).tag == "breakout_vol4"
+
+
+def test_alert_flags_climax_and_chase_price():
+    from src.notify.telegram_client import TelegramClient
+    from src.screener.accumulation import ACC_CLIMAX_VOL_X, ACC_MAX_ENTRY_GAP_PCT, breakout_volume_x
+
+    b = BASE_LEN + ACC_WINDOW + 1
+    for vol, climax in ((1_000_000, False), (2_000_000, True)):  # 窗口均量 400 張 → 2.5× / 5×
+        f = AccFrame(_breakout_frame(next_open=50.0, breakout_volume=vol))
+        alert = accumulation_state(f, b, "1111")
+        assert alert is not None and alert.is_breakout
+        assert alert.breakout_volume_x == pytest.approx(breakout_volume_x(f, b, alert.setup))
+        assert alert.is_climax is climax
+        assert alert.max_chase_price == pytest.approx(alert.setup.box_high * (1 + ACC_MAX_ENTRY_GAP_PCT / 100))
+        text = TelegramClient("t", "c").format_accumulation_summary([alert], [], {}, "2026/12/21")
+        assert f"明日開盤 > {alert.max_chase_price:.2f}" in text
+        assert ("爆量突破" in text) is climax
+        assert (f">{ACC_CLIMAX_VOL_X:g}×" in " ".join(alert.review_notes)) is climax
