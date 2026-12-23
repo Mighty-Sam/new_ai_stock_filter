@@ -263,3 +263,85 @@ def test_b_signal_has_no_fixed_gap_price():
     assert b.early_gap_price is None
     text = TelegramClient(bot_token="", chat_id="").format_high_base_summary([], [b], [], {"6590": "普鴻"}, "2026/12/03")
     assert "買進隔天開低 ≥ 2% 或收黑 K 實體 ≥ 3% 就停損" in text
+
+
+# ---------------------------------------------------------------- 預設推播：只列高勝率組合
+
+
+def _strong_and_plain():
+    strong = _signal("6590")
+    strong.close, strong.stop_loss_price, strong.risk_pct = 100.0, 90.0, 10.0
+    plain = _signal("1111")
+    plain.close, plain.stop_loss_price, plain.risk_pct = 100.0, 96.0, 4.0
+    return strong, plain
+
+
+def test_high_win_only_summary_lists_only_high_win():
+    strong, plain = _strong_and_plain()
+    client = TelegramClient(bot_token="", chat_id="")
+    text = client.format_high_base_summary(
+        [plain],
+        [strong],
+        [hb.HighBaseExclusion("2222", "處置中")],
+        {"6590": "普鴻", "1111": "測試", "2222": "排除"},
+        "2026/12/24",
+        resonance_codes=["1111"],
+        high_win_only=True,
+    )
+    assert "今日 1 檔" in text
+    assert "6590 普鴻" in text and "1111" not in text
+    assert hb.HB_HIGH_WIN_NOTE in text and hb.HB_NOTE not in text
+    assert "處置中" not in text
+    assert hb.HB_HIGH_WIN_EXIT_TEXT in text and hb.EXIT_RULE_TEXT not in text
+
+    empty = client.format_high_base_summary([], [plain], [], {"1111": "測試"}, "2026/12/24", high_win_only=True)
+    assert "今日 0 檔" in empty and "今日無符合條件個股" in empty
+    assert hb.HB_HIGH_WIN_EXIT_TEXT not in empty
+
+
+def test_main_defaults_to_high_win_only(monkeypatch):
+    import main
+
+    called = []
+    monkeypatch.setattr(main, "run_high_win_only", lambda args: called.append(args) or 0)
+    monkeypatch.setattr(main, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr("sys.argv", ["main.py", "--dry-run"])
+    assert main.main() == 0
+    assert len(called) == 1 and not called[0].all_strategies
+
+
+def test_run_high_win_only_dry_run_prints_only_high_win(monkeypatch, tmp_path, capsys):
+    import main
+
+    strong, plain = _strong_and_plain()
+    out = hb.HighBaseScanOutput(
+        theme_hits=[],
+        other_hits=[strong, plain],
+        excluded=[],
+        price_data={},
+        scan_date=date(2026, 12, 24),
+        is_trading_day=True,
+    )
+    monkeypatch.setattr(main, "get_stock_metadata", lambda: {})
+    monkeypatch.setattr(main, "scan_high_base", lambda **kw: out)
+    monkeypatch.setattr(main, "get_stock_list", lambda: {"6590": "普鴻", "1111": "測試"})
+    flows_for = []
+    monkeypatch.setattr(main, "fetch_institutional_flows", lambda codes, end_date: flows_for.append(codes) or {})
+    monkeypatch.setattr("sys.argv", ["main.py", "--dry-run", "--output-dir", str(tmp_path)])
+    args = main.parse_args()
+    assert main.run_high_win_only(args) == 0
+    text = capsys.readouterr().out
+    assert "🎯 高檔收斂｜高勝率組合" in text
+    assert "6590 普鴻" in text and "1111 測試" not in text
+    assert flows_for == [["6590"]]
+
+
+def test_run_high_win_only_skips_non_trading_day(monkeypatch, tmp_path):
+    import main
+
+    out = hb.HighBaseScanOutput([], [], [], {}, date(2026, 12, 26), is_trading_day=False)
+    monkeypatch.setattr(main, "get_stock_metadata", lambda: {})
+    monkeypatch.setattr(main, "scan_high_base", lambda **kw: out)
+    monkeypatch.setattr(main, "get_stock_list", lambda: (_ for _ in ()).throw(AssertionError("不該繼續")))
+    monkeypatch.setattr("sys.argv", ["main.py", "--dry-run", "--output-dir", str(tmp_path)])
+    assert main.run_high_win_only(main.parse_args()) == 0

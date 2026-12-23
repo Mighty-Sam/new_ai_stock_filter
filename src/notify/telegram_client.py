@@ -927,8 +927,13 @@ class TelegramClient:
         resonance_codes: Optional[List[str]] = None,
         checks_skipped: Optional[List[str]] = None,
         max_other: int = 10,
+        high_win_only: bool = False,
     ) -> str:
         meta = metadata or {}
+        if high_win_only:
+            return self._format_high_win_only_summary(
+                theme_hits + other_hits, stock_names, scan_date, meta, chip_flows, checks_skipped
+            )
         lines = [
             f"📊 高檔收斂洗盤（{THEME_LABEL} 優先）",
             f"日期：{scan_date}",
@@ -967,6 +972,38 @@ class TelegramClient:
             lines.append(HB_HIGH_WIN_EXIT_TEXT)
         return "\n".join(lines)
 
+    def _format_high_win_only_summary(
+        self,
+        hits: List[HighBaseSignal],
+        stock_names: Dict[str, str],
+        scan_date: str,
+        metadata: Dict[str, StockMetadata],
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+        checks_skipped: Optional[List[str]] = None,
+        max_items: int = 15,
+    ) -> str:
+        """預設推播：只列高勝率組合（不含一般觀察名單、排除清單與族群共振）。"""
+        picks = [s for s in hits if s.is_high_win_setup]
+        lines = [
+            "🎯 高檔收斂｜高勝率組合",
+            f"日期：{scan_date}",
+            f"⚠️ {HB_HIGH_WIN_NOTE}",
+            f"今日 {len(picks)} 檔",
+        ]
+        if picks:
+            lines.append("")
+            for i, s in enumerate(picks[:max_items], 1):
+                lines.append(self._format_high_base_line(s, i, stock_names, metadata, chip_flows))
+            if len(picks) > max_items:
+                lines.append(f"... 其餘 {len(picks) - max_items} 檔")
+        else:
+            lines += ["", "今日無符合條件個股。"]
+        if checks_skipped:
+            lines.append(f"⚠️ 資料取得失敗，未檢查：{'、'.join(checks_skipped)}")
+        if picks:
+            lines += ["", HB_HIGH_WIN_EXIT_TEXT]
+        return "\n".join(lines)
+
     def notify_high_base_results(
         self,
         theme_hits: List[HighBaseSignal],
@@ -980,6 +1017,7 @@ class TelegramClient:
         resonance_codes: Optional[List[str]] = None,
         checks_skipped: Optional[List[str]] = None,
         batch_delay: float = 1.0,
+        high_win_only: bool = False,
     ) -> None:
         if not self.configured:
             logger.warning("Telegram 未設定")
@@ -997,8 +1035,12 @@ class TelegramClient:
                 chip_flows=chip_flows,
                 resonance_codes=resonance_codes,
                 checks_skipped=checks_skipped,
+                high_win_only=high_win_only,
             )
         )
+        if high_win_only:
+            theme_hits = [s for s in theme_hits if s.is_high_win_setup]
+            other_hits = [s for s in other_hits if s.is_high_win_setup]
         time.sleep(batch_delay)
 
         chips = chip_flows or {}

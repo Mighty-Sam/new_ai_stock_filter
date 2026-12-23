@@ -114,12 +114,86 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="略過型態相似度比對（以圖搜圖，樣板見 data/pattern_templates.json）",
     )
+    parser.add_argument(
+        "--all-strategies",
+        action="store_true",
+        help=(
+            "跑全部策略（均線回踩、爆量價穩、W 底、漲停量縮、長下影、SPR、高檔收斂、吃貨突破、以圖搜圖）；"
+            "預設只推播保留期驗證最好的高檔收斂高勝率組合，上面的 --skip-* 只在此模式有作用"
+        ),
+    )
     return parser.parse_args()
+
+
+def run_high_win_only(args: argparse.Namespace) -> int:
+    """預設推播：只跑高檔收斂、只推高勝率組合（保留期 2017/6–2020 扣成本 PF 1.55，目前驗證最好的策略）。"""
+    output_dir = Path(args.output_dir) / "high_base"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata = get_stock_metadata()
+    scan = scan_high_base(max_workers=args.workers, stock_limit=args.limit, metadata=metadata)
+    if not scan.is_trading_day and not args.skip_trading_check:
+        msg = f"今日 ({scan.scan_date}) 非交易日，略過掃描。"
+        logger.info(msg)
+        if not args.dry_run:
+            TelegramClient().send_message(f"🎯 高檔收斂｜高勝率組合\n{msg}")
+        return 0
+
+    stock_names = get_stock_list()
+    picks = [s for s in scan.all_hits if s.is_high_win_setup]
+    chart_paths = {}
+    for s in picks:
+        df = scan.price_data.get(s.stock_code)
+        if df is None:
+            continue
+        chart_paths[s.stock_code] = plot_candlestick(
+            df=df,
+            stock_code=s.stock_code,
+            stock_name=stock_names.get(s.stock_code, ""),
+            signal_date=s.signal_date,
+            output_path=output_dir / f"{s.stock_code}.png",
+            grade=None,
+            review_notes=s.review_notes,
+        )
+        logger.info(
+            "高勝率組合: %s %s | %s | 收盤 %.2f | 停損 %.2f（%.1f%%）",
+            s.stock_code,
+            stock_names.get(s.stock_code, ""),
+            s.kind_label,
+            s.close,
+            s.stop_loss_price,
+            s.risk_pct,
+        )
+
+    chip_flows = (
+        fetch_institutional_flows([s.stock_code for s in picks], end_date=scan.scan_date) if picks else {}
+    )
+    scan_date_str = scan.scan_date.strftime("%Y/%m/%d")
+    client = TelegramClient()
+    common = dict(
+        theme_hits=scan.theme_hits,
+        other_hits=scan.other_hits,
+        excluded=scan.excluded,
+        stock_names=stock_names,
+        scan_date=scan_date_str,
+        metadata=metadata,
+        chip_flows=chip_flows,
+        checks_skipped=scan.checks_skipped,
+        high_win_only=True,
+    )
+    logger.info("高檔收斂 %d 檔，其中高勝率組合 %d 檔", len(scan.all_hits), len(picks))
+    if args.dry_run:
+        print(client.format_high_base_summary(**common))
+        return 0
+    client.notify_high_base_results(chart_paths=chart_paths, **common)
+    return 0
 
 
 def main() -> int:
     load_dotenv()
     args = parse_args()
+    if not args.all_strategies:
+        return run_high_win_only(args)
     skip_theme = args.skip_theme or not args.enable_theme
 
     output_dir = Path(args.output_dir)
