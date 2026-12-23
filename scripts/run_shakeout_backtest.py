@@ -9,6 +9,11 @@
   出場：持有滿 hold 天收盤出
 對照組（--control）：收盤 > 前 20 日最高、量 ≥ VOL_MULT × 均量；停損為前 10 日最低；其餘相同。
 
+可選條件（兩組都套用）：
+  --base：長期打底。S 日（對照組為突破日）前 BASE_DAYS 根的 最高/最低-1 ≤ BASE_MAX_RANGE%，
+          且當天最高（對照組為收盤）> 這 BASE_DAYS 根的最高
+  --market：確認日（對照組為突破日）0050 收盤 > MA20 且 MA20 > MA60（同 high_base 濾網）；無資料的日子不做
+
 只在 [start, end] 內產生訊號（以 C 日 / 突破日為準）。統計扣 0.585% 來回成本。
 """
 
@@ -28,6 +33,15 @@ LOOKBACK = 20
 VOL_MULT = 2.0
 MIN_AVG_VOL = 500_000
 LIMIT_UP = 0.095
+BASE_DAYS = 120
+BASE_MAX_RANGE = 50.0
+
+
+def load_market_regime():
+    b = pd.read_parquet("data/cache/prices/0050.parquet").dropna(subset=["close"])
+    close = b["close"].astype(float)
+    ma20, ma60 = close.rolling(20).mean(), close.rolling(60).mean()
+    return ((close > ma20) & (ma20 > ma60))[ma60.notna()]
 
 
 def _load(path: str) -> pd.DataFrame | None:
@@ -37,6 +51,7 @@ def _load(path: str) -> pd.DataFrame | None:
         return None
     df = df[["open", "high", "low", "close", "volume"]].dropna()
     df = df[(df["close"] > 0) & (df["volume"] > 0)]
+    df = df[~df.index.duplicated(keep="last")].sort_index()
     return df if len(df) > 60 else None
 
 
@@ -60,7 +75,7 @@ def _simulate(o, h, l, c, entry_i, stop, hold):
 
 
 def scan_stock(args):
-    path, start, end, holds, control, min_gap, max_gap = args
+    path, start, end, holds, control, min_gap, max_gap, base, regime = args
     df = _load(path)
     if df is None:
         return []
@@ -71,6 +86,14 @@ def scan_stock(args):
     prior_hh = pd.Series(h).shift(1).rolling(LOOKBACK).max().to_numpy()
     prior_av = pd.Series(v).shift(1).rolling(LOOKBACK).mean().to_numpy()
     prior_ll10 = pd.Series(l).shift(1).rolling(10).min().to_numpy()
+    base_hh = pd.Series(h).shift(1).rolling(BASE_DAYS).max().to_numpy()
+    base_ll = pd.Series(l).shift(1).rolling(BASE_DAYS).min().to_numpy()
+    base_ok = (base_hh / base_ll - 1) * 100 <= BASE_MAX_RANGE  # NaN → False
+    if regime is not None:
+        mkt = regime.reindex(idx).to_numpy()  # 該日無資料 → NaN → 不做
+
+    def market_ok(i):
+        return regime is None or mkt[i] is True or mkt[i] == 1.0
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
 
     events = []  # (signal_i, stop, info)
@@ -84,6 +107,8 @@ def scan_stock(args):
                 continue
             if not (prior_av[s] >= MIN_AVG_VOL and v[s] >= VOL_MULT * prior_av[s]):
                 continue
+            if base and not (base_ok[s] and h[s] > base_hh[s]):
+                continue
             conf = None
             for k in range(s + 1, min(s + max_gap, n - 1) + 1):
                 if c[k] >= o[s]:
@@ -92,6 +117,8 @@ def scan_stock(args):
             if conf is None:
                 continue
             if not (start_ts <= idx[conf] <= end_ts):
+                continue
+            if not market_ok(conf):
                 continue
             stop = l[s : conf + 1].min()
             events.append(
@@ -103,6 +130,10 @@ def scan_stock(args):
             if not (start_ts <= idx[i] <= end_ts):
                 continue
             if c[i] > prior_hh[i] and prior_av[i] >= MIN_AVG_VOL and v[i] >= VOL_MULT * prior_av[i]:
+                if base and not (base_ok[i] and c[i] > base_hh[i]):
+                    continue
+                if not market_ok(i):
+                    continue
                 events.append((i, prior_ll10[i], {}))
 
     out = []
@@ -154,17 +185,21 @@ def main():
     ap.add_argument("--control", action="store_true")
     ap.add_argument("--min-gap", type=int, default=2)
     ap.add_argument("--max-gap", type=int, default=10)
+    ap.add_argument("--base", action="store_true")
+    ap.add_argument("--market", action="store_true")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
     holds = [int(x) for x in a.holds.split(",")]
     paths = sorted(p for p in glob.glob("data/cache/prices/*.parquet") if Path(p).stem != "0050")
-    jobs = [(p, a.start, a.end, holds, a.control, a.min_gap, a.max_gap) for p in paths]
+    regime = load_market_regime() if a.market else None
+    jobs = [(p, a.start, a.end, holds, a.control, a.min_gap, a.max_gap, a.base, regime) for p in paths]
     rows = []
     with ProcessPoolExecutor() as ex:
         for r in ex.map(scan_stock, jobs, chunksize=20):
             rows.extend(r)
     t = pd.DataFrame(rows)
-    name = ("control" if a.control else "shakeout") + (f"_{a.tag}" if a.tag else "")
+    tag = "_".join(x for x in ["base" if a.base else "", "mkt" if a.market else "", a.tag] if x)
+    name = ("control" if a.control else "shakeout") + (f"_{tag}" if tag else "")
     period = f"{a.start.replace('-', '')}_{a.end.replace('-', '')}"
     Path("data").mkdir(exist_ok=True)
     if not t.empty:
