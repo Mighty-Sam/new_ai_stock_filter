@@ -12,6 +12,7 @@ from src.backtest.pattern_match_backtest import ALL_TEMPLATES, backtest_frame, d
 from src.screener import pattern_match as pm
 from src.screener.pattern_match import (
     PM_MIN_BARS,
+    PM_MIN_SCORE,
     PM_WINDOW,
     PatternFrame,
     build_template,
@@ -162,17 +163,97 @@ def test_backtest_frame_excludes_self_and_enters_next_open():
     df = make_df(n=320, seed=13)
     end = df.index[220]
     t = build_template("1111", df, end.date())
-    start, stop = df.index[0].date(), df.index[-1].date()
-    th_self, _, _ = backtest_frame("1111", df, [t], start, stop, threshold=99.9)
+    th_self, _, _ = backtest_frame("1111", df, [t], df.index[0].date(), df.index[-1].date(), threshold=99.9)
     assert th_self[t.id] == [] and th_self[ALL_TEMPLATES] == []
-    th, floor, base = backtest_frame("2222", df, [t], start, stop, threshold=99.9)
+    # 另一檔同樣走勢、但日期在三年後（不在樣板期間內）
+    other = df.set_axis(pd.bdate_range("2028-01-03", periods=len(df)))
+    th, _, base = backtest_frame("2222", other, [t], other.index[0].date(), other.index[-1].date(), threshold=99.9)
     (hit,) = th[t.id]
-    assert hit.signal_date == end.date() and hit.score == pytest.approx(100.0)
-    assert hit.entry_date == df.index[221].date()
-    assert hit.entry_price == pytest.approx(df["open"].iloc[221], rel=1e-4)
-    assert hit.fwd20_pct == pytest.approx((df["close"].iloc[240] / df["open"].iloc[221] - 1) * 100, abs=0.01)
-    assert th[ALL_TEMPLATES][0].signal_date == end.date()
+    assert hit.signal_date == other.index[220].date() and hit.score == pytest.approx(100.0)
+    assert hit.entry_date == other.index[221].date()
+    assert hit.entry_price == pytest.approx(other["open"].iloc[221], rel=1e-4)
+    assert hit.fwd20_pct == pytest.approx((other["close"].iloc[240] / other["open"].iloc[221] - 1) * 100, abs=0.01)
+    assert th[ALL_TEMPLATES][0].signal_date == other.index[220].date()
     assert base["n_fwd20"] > 0
+
+
+def test_backtest_excludes_template_period_for_every_stock():
+    df = make_df(n=320, seed=13)
+    t = build_template("1111", df, df.index[220].date())
+    th, buckets, base = backtest_frame("2222", df, [t], df.index[0].date(), df.index[-1].date(), threshold=99.9)
+    assert th[t.id] == [] and th[ALL_TEMPLATES] == []  # 同一段時間，即使形狀完全一樣也不算
+    assert all(not (200 - PM_WINDOW <= list(df.index).index(pd.Timestamp(h.signal_date)) <= 260) for h in buckets[t.id])
+    other = df.set_axis(pd.bdate_range("2028-01-03", periods=len(df)))
+    _, _, base_far = backtest_frame("2222", other, [t], other.index[0].date(), other.index[-1].date(), threshold=99.9)
+    assert base["n_fwd20"] < base_far["n_fwd20"]  # 基準也排除樣板期間
+
+
+def test_multi_template_backtest_excludes_every_template_period():
+    """多樣板回測：樣板 A 的期間對樣板 B 與「全部樣板」的命中也要排除，跟基準一致。"""
+    df = make_df(n=900, seed=21)
+    a = build_template("1111", df, df.index[400].date())
+    b = build_template("3333", df, df.index[700].date())
+    th, buckets, _ = backtest_frame("2222", df, [a, b], df.index[0].date(), df.index[-1].date(), threshold=0.0)
+    idx = list(df.index)
+    for tid in (a.id, b.id, ALL_TEMPLATES):
+        for h in th[tid] + buckets[tid]:
+            i = idx.index(pd.Timestamp(h.signal_date))
+            assert not (400 - PM_WINDOW <= i <= 440) and not (700 - PM_WINDOW <= i <= 740)
+    assert th[b.id]  # 其他日子仍有命中
+
+
+def test_load_templates_strict_raises_instead_of_dropping(tmp_path):
+    import json
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_templates(bad, strict=True)
+    df = make_df(seed=22)
+    good = build_template("1234", df, df.index[-1].date())
+    path = tmp_path / "mixed.json"
+    save_templates([good], path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["templates"].append({"stock_code": "9999", "end_date": "2025-01-01"})
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_templates(path, strict=True)
+
+
+def test_cli_write_commands_refuse_to_overwrite_unreadable_file(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("run_pattern_match_cli", Path("scripts/run_pattern_match.py"))
+    cli = importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(sys, "argv", ["x"])
+    spec.loader.exec_module(cli)
+    df = make_df(seed=23)
+    good = build_template("1234", df, df.index[-1].date())
+    path = tmp_path / "tpl.json"
+    save_templates([good], path)
+    text = path.read_text(encoding="utf-8").replace("]}", "]},", 1)  # 弄壞 JSON
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(cli, "load_templates", lambda strict=False: load_templates(path, strict=strict))
+    monkeypatch.setattr(cli, "save_templates", lambda ts: pytest.fail("不應寫入"))
+    assert cli.cmd_remove(good.id) == 1
+    assert cli.cmd_set_enabled(good.id, False) == 1
+    assert path.read_text(encoding="utf-8") == text
+
+
+def test_score_buckets_detect_each_level_independently():
+    from src.backtest import pattern_match_backtest as bt
+
+    scores = np.full(200, 40.0)
+    scores[130:136] = [56, 61, 66, 72, 76, 74]  # 逐日爬升的一段
+    eligible = np.ones(200, dtype=bool)
+    firsts = {}
+    for lo, hi in bt.PM_SCORE_BUCKETS:
+        hits = detect_hits(scores, eligible & (scores < hi), lo)
+        firsts[(lo, hi)] = [scores[i] for i in hits]
+    assert firsts[(55, 60)] == [56] and firsts[(60, 65)] == [61] and firsts[(65, 70)] == [66]
+    assert firsts[(70, 75)] == [72] and firsts[(75, 101)] == [76]
 
 
 def test_backtest_frame_respects_liquidity():
@@ -192,7 +273,9 @@ def test_push_summary_and_line_text():
     text = client.format_pattern_summary([hit], {"1234": "甲公司"}, "2026/12/23", 1, candidates=3)
     assert "🔍 型態相似度比對" in text and "觀察名單" in text
     assert "1234 甲公司｜100 分（最像 4722 " in text and "國精化" in text
-    assert "≥ " in text and "3 檔，列出前 1 檔" in text
+    assert f"≥ {PM_MIN_SCORE:g} 分 3 檔，列出前 1 檔" in text
+    custom = client.format_pattern_summary([hit], {}, "2026/12/23", 1, candidates=3, min_score=62.5)
+    assert "≥ 62.5 分 3 檔" in custom
     empty = client.format_pattern_summary([], {}, "2026/12/23", 2)
     assert "今日沒有與樣板相似的個股" in empty
 
@@ -204,3 +287,44 @@ def test_plot_pattern_pair_writes_png(tmp_path):
     t = build_template("4722", df, df.index[200].date())
     out = plot_pattern_pair(t.ohlcv, t.label, df, "1234", "甲", 88.0, tmp_path / "x.png", review_notes=["a", "b"])
     assert out.exists() and out.stat().st_size > 0
+
+
+def test_load_templates_tolerates_corrupt_file(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text("", encoding="utf-8")
+    assert load_templates(bad) == []
+    df = make_df(seed=17)
+    good = build_template("1234", df, df.index[-1].date())
+    path = tmp_path / "mixed.json"
+    save_templates([good], path)
+    import json
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["templates"].append({"stock_code": "9999", "end_date": "2025-01-01"})  # 缺特徵
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert [t.id for t in load_templates(path)] == [good.id]
+
+
+def test_enabled_flag_round_trip_and_scan_filter(tmp_path, monkeypatch):
+    df = make_df(seed=18)
+    on = build_template("1111", df, df.index[-1].date())
+    off = build_template("2222", df, df.index[-2].date())
+    off.enabled = False
+    path = tmp_path / "tpl.json"
+    save_templates([on, off], path)
+    loaded = load_templates(path)
+    assert [t.enabled for t in loaded] == [True, False]
+
+    seen = {}
+
+    def fake_run(process_stock, **kwargs):
+        seen["templates"] = process_stock.keywords["templates"]
+        from src.screener.scan_runner import ScanRun
+
+        return ScanRun(results=[], price_data={}, scan_date=date(2026, 12, 23), is_trading_day=True, total_codes=0)
+
+    monkeypatch.setattr(pm, "load_templates", lambda: loaded)
+    monkeypatch.setattr(pm, "run_market_scan", fake_run)
+    out = pm.scan_pattern_match(trading_day=True)
+    assert [t.id for t in seen["templates"]] == [on.id]
+    assert out.template_count == 1 and out.min_score == PM_MIN_SCORE

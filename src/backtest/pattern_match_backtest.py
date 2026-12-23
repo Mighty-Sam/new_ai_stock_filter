@@ -5,7 +5,10 @@
 - 樣板股自己在樣板截止日前後 PM_WINDOW 根不算（excluded_span），避免自己比到自己
 - 命中隔天開盤進場，統計固定天期報酬（20 / 40 日收盤）與 40 日內最大漲幅；不模擬停損停利
 - 基準：同流動性門檻的所有股票日，隔天開盤進場的同口徑報酬
-- 分數分層（PM_SCORE_BUCKETS）用較低門檻 PM_BUCKET_FLOOR 另跑一次，看分數越高是否越準
+- 分數分層（PM_SCORE_BUCKETS）：每一層各自偵測「分數落在該層的第一天」（同樣有冷卻期），看分數越高是否越準
+  （不能用最低門檻偵測再分層：分數是逐日爬升的，冷卻期會把後面更高分的日子吃掉，幾乎全落在最低層）
+- 事後選樣偏誤：樣板是因為「之後大漲」才被挑中，同一段時間其他股票也會搭上同一波行情。
+  因此所有股票在樣板期間（樣板截止日前 PM_WINDOW 根～後 EXCURSION_DAYS 根）都不算命中，基準也排除這些日子
 """
 
 from __future__ import annotations
@@ -42,7 +45,7 @@ FORWARD_HORIZONS = (20, 40)
 EXCURSION_DAYS = 40
 MFE_THRESHOLDS = (20, 30, 50)
 PM_BUCKET_FLOOR = 55.0
-PM_SCORE_BUCKETS = ((55, 60), (60, 65), (65, 70), (70, 101))
+PM_SCORE_BUCKETS = ((55, 60), (60, 65), (65, 70), (70, 75), (75, 101))
 ALL_TEMPLATES = "全部樣板（取最高分）"
 OUTPUT_DIR = Path("data")
 
@@ -105,6 +108,21 @@ def detect_hits(
     return hits
 
 
+def template_period_span(f: PatternFrame, template: PatternTemplate) -> Optional[Tuple[int, int]]:
+    """樣板期間（任何股票）：樣板截止日前 PM_WINDOW 根～後 EXCURSION_DAYS 根；回傳 index 區間（含），不重疊為 None。"""
+    if f.n == 0:
+        return None
+    end = pd.Timestamp(template.end_date)
+    pos = int(f.index.searchsorted(end))
+    lo, hi = pos - PM_WINDOW, pos + EXCURSION_DAYS
+    if hi < 0 or lo > f.n - 1:
+        return None
+    # 樣板日期在這段資料之外太遠時 searchsorted 會貼在頭尾，用日曆天再確認一次
+    if end < f.index[0] - pd.Timedelta(days=EXCURSION_DAYS * 2) or end > f.index[-1] + pd.Timedelta(days=PM_WINDOW * 2):
+        return None
+    return max(lo, 0), min(hi, f.n - 1)
+
+
 def _eligible_mask(f: PatternFrame, start_date: date, end_date: date) -> np.ndarray:
     days = f.index.normalize()
     in_range = (days >= pd.Timestamp(start_date)) & (days <= pd.Timestamp(end_date))
@@ -124,9 +142,19 @@ def backtest_frame(
     """回傳（門檻命中 {樣板 id: hits}、分層用命中 {樣板 id: hits}、基準累計）。"""
     f = PatternFrame(df)
     eligible = _eligible_mask(f, start_date, end_date)
+    # 任一樣板的樣板期間：所有樣板的命中與基準都排除同一批日子，否則多樣板回測時
+    # 樣板 B 的命中會吃到樣板 A 事後挑選的那波行情，基準卻排除掉
+    in_any_period = np.zeros(f.n, dtype=bool)
+    for t in templates:
+        period = template_period_span(f, t)
+        if period is not None:
+            lo, hi = max(period[0], 0), min(period[1], f.n - 1)
+            if lo <= hi:
+                in_any_period[lo : hi + 1] = True
     per_template: Dict[str, np.ndarray] = {}
     for t in templates:
         scores = f.scores(t.features)
+        scores[in_any_period] = np.nan
         span = excluded_span(f, stock_code, t)
         if span is not None:
             lo, hi = max(span[0], 0), min(span[1], f.n - 1)
@@ -139,11 +167,13 @@ def backtest_frame(
             best = np.where(np.isnan(stacked).all(axis=0), np.nan, np.nanmax(np.nan_to_num(stacked, nan=-1.0), axis=0))
         per_template[ALL_TEMPLATES] = best
 
-    def collect(level: float) -> Dict[str, List[PatternBacktestHit]]:
+    def collect(level: float, below: float = np.inf) -> Dict[str, List[PatternBacktestHit]]:
         out: Dict[str, List[PatternBacktestHit]] = {}
         for tid, scores in per_template.items():
             rows = []
-            for i in detect_hits(scores, eligible, level):
+            with np.errstate(invalid="ignore"):
+                mask = eligible & (scores < below)
+            for i in detect_hits(scores, mask, level):
                 entry_date, entry_price, fwd = _forward(f, df, i)
                 rows.append(
                     PatternBacktestHit(
@@ -161,34 +191,41 @@ def backtest_frame(
             out[tid] = rows
         return out
 
-    return collect(threshold), collect(bucket_floor), baseline_counts(f, df, eligible)
+    bucketed: Dict[str, List[PatternBacktestHit]] = {tid: [] for tid in per_template}
+    for lo, hi in PM_SCORE_BUCKETS:
+        if hi <= bucket_floor:
+            continue
+        for tid, rows in collect(max(lo, bucket_floor), hi).items():
+            bucketed[tid].extend(rows)
+    return collect(threshold), bucketed, baseline_counts(f, df, eligible & ~in_any_period)
 
 
 # ---------------------------------------------------------------- 基準
 
 
 def _new_baseline() -> Dict[str, float]:
-    keys = ["n_fwd20", "sum_fwd20", "pos_fwd20", "n_mfe"] + [f"mfe_ge_{t}" for t in MFE_THRESHOLDS]
+    keys = [f"{k}_fwd{h}" for h in FORWARD_HORIZONS for k in ("n", "sum", "pos")]
+    keys += ["n_mfe"] + [f"mfe_ge_{t}" for t in MFE_THRESHOLDS]
     return {k: 0.0 for k in keys}
 
 
 def baseline_counts(f: PatternFrame, df: pd.DataFrame, eligible: np.ndarray) -> Dict[str, float]:
-    """同流動性、同期間、可比對的所有股票日：隔天開盤買、持有 20 日報酬與 40 日內最大漲幅。"""
+    """同流動性、同期間、可比對的所有股票日：隔天開盤買、持有 20 / 40 日報酬與 40 日內最大漲幅。"""
     out = _new_baseline()
     n = f.n
     opens = df["open"].to_numpy(dtype=float)
     highs = df["high"].to_numpy(dtype=float)
     entry_open = np.full(n, np.nan)
     entry_open[:-1] = opens[1:]
-    h = 20
-    exit_close = np.full(n, np.nan)
-    if n > h:
-        exit_close[: n - h] = f.close[h:]  # 訊號日 i → 進場 i+1 → 第 20 根收盤 = i+20
-    ok = eligible & (entry_open > 0) & np.isfinite(exit_close)
-    r = exit_close[ok] / entry_open[ok] - 1
-    out["n_fwd20"] = float(ok.sum())
-    out["sum_fwd20"] = float(r.sum() * 100)
-    out["pos_fwd20"] = float((r > 0).sum())
+    for h in FORWARD_HORIZONS:
+        exit_close = np.full(n, np.nan)
+        if n > h:
+            exit_close[: n - h] = f.close[h:]  # 訊號日 i → 進場 i+1 → 第 h 根收盤 = i+h
+        ok = eligible & (entry_open > 0) & np.isfinite(exit_close)
+        r = exit_close[ok] / entry_open[ok] - 1
+        out[f"n_fwd{h}"] = float(ok.sum())
+        out[f"sum_fwd{h}"] = float(r.sum() * 100)
+        out[f"pos_fwd{h}"] = float((r > 0).sum())
     d = EXCURSION_DAYS
     if n > d:
         windows = np.lib.stride_tricks.sliding_window_view(highs, d).max(axis=1)  # 第 k 列 = k..k+d-1
@@ -204,9 +241,10 @@ def baseline_counts(f: PatternFrame, df: pd.DataFrame, eligible: np.ndarray) -> 
 
 def summarize_baseline(acc: Dict[str, float]) -> Dict[str, Optional[float]]:
     res: Dict[str, Optional[float]] = {"stock_days": int(acc["n_fwd20"])}
-    if acc["n_fwd20"]:
-        res["fwd20_avg_pct"] = round(acc["sum_fwd20"] / acc["n_fwd20"], 2)
-        res["fwd20_win_rate"] = round(acc["pos_fwd20"] / acc["n_fwd20"] * 100, 1)
+    for h in FORWARD_HORIZONS:
+        if acc[f"n_fwd{h}"]:
+            res[f"fwd{h}_avg_pct"] = round(acc[f"sum_fwd{h}"] / acc[f"n_fwd{h}"], 2)
+            res[f"fwd{h}_win_rate"] = round(acc[f"pos_fwd{h}"] / acc[f"n_fwd{h}"] * 100, 1)
     if acc["n_mfe"]:
         for t in MFE_THRESHOLDS:
             res[f"mfe40_ge_{t}_rate"] = round(acc[f"mfe_ge_{t}"] / acc["n_mfe"] * 100, 1)
@@ -328,6 +366,7 @@ def run_pattern_backtest(
         "pattern_window": PM_WINDOW,
         "threshold": threshold,
         "bucket_floor": PM_BUCKET_FLOOR,
+        "template_period_excluded": f"樣板截止日前 {PM_WINDOW} 根～後 {EXCURSION_DAYS} 根（所有股票，含基準）",
         "cooldown_days": PM_COOLDOWN_DAYS,
         "stocks_scanned": len(universe),
         "stocks_with_data": with_data,

@@ -47,7 +47,8 @@ PM_MA_SPREAD_SCALE = 0.06
 PM_SCALAR_SCALES = np.array([0.15, 0.08, 0.05])  # 振幅、距高點、MA60 斜率
 SCALAR_NAMES = ("振幅", "距窗口高點", "MA60 斜率")
 
-PM_MIN_SCORE = 80.0
+# 門檻依回測分數分層決定（README）：全市場流動股票日中 ≥ 65 分約占前 0.2%
+PM_MIN_SCORE = 65.0
 PM_TOP_N = 10
 PM_LIQ_DAYS = 20
 PM_MIN_AVG_SHARES = 200_000  # 近 20 日均量 ≥ 200 張
@@ -55,7 +56,11 @@ SHARES_PER_LOT = 1000
 
 PM_TEMPLATES_PATH = Path("data/pattern_templates.json")
 
-PM_NOTE = "觀察名單，非買進訊號；回測結果見 README"
+PM_NOTE = (
+    "觀察名單，非買進訊號。回測 4722 樣板 ≥ 65 分、隔日開盤買持有 40 日（未扣成本）："
+    "2021–2023 均 +5.1%（基準 +2.7%）、2023/12–2026 均 +5.4%（基準 +1.6%），"
+    "但 2019–2020 與基準持平（+4.1%）；證據偏弱，新樣板要先回測再啟用"
+)
 
 
 # ---------------------------------------------------------------- 特徵
@@ -210,6 +215,7 @@ class PatternTemplate:
     features: PatternFeatures
     ohlcv: pd.DataFrame  # 截止日（含）往前 PM_CHART_BARS 根，畫對照圖用
     note: str = ""
+    enabled: bool = True  # 每日推播只用啟用的樣板；回測一律可跑（先回測、有效再啟用）
 
     @property
     def id(self) -> str:
@@ -226,6 +232,7 @@ class PatternTemplate:
             "stock_code": self.stock_code,
             "end_date": self.end_date.isoformat(),
             "note": self.note,
+            "enabled": self.enabled,
             "window": len(self.features.price),
             "features": self.features.to_dict(),
             "ohlcv": [
@@ -247,6 +254,7 @@ class PatternTemplate:
             features=PatternFeatures.from_dict(d["features"]),
             ohlcv=ohlcv,
             note=d.get("note", ""),
+            enabled=bool(d.get("enabled", True)),
         )
 
 
@@ -264,16 +272,35 @@ def build_template(stock_code: str, df: pd.DataFrame, end_date: date, note: str 
     return PatternTemplate(stock_code=stock_code, end_date=actual, features=feats, ohlcv=ohlcv, note=note)
 
 
-def load_templates(path: Path = PM_TEMPLATES_PATH) -> List[PatternTemplate]:
+def load_templates(path: Path = PM_TEMPLATES_PATH, strict: bool = False) -> List[PatternTemplate]:
+    """讀樣板檔。預設容錯（壞檔回 []、壞樣板略過），每日推播不會因此中斷；
+    strict=True 時遇到任何問題就丟 ValueError，給會覆寫樣板檔的指令用，避免把讀不到的樣板寫掉。"""
     if not path.exists():
         return []
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        entries = raw.get("templates", [])
+        if not isinstance(entries, list):
+            raise ValueError("templates 不是陣列")
+    except (OSError, ValueError, AttributeError) as exc:
+        if strict:
+            raise ValueError(f"樣板檔 {path} 讀取失敗：{exc}") from exc
+        logger.error("樣板檔 %s 讀取失敗（%s），視為沒有樣板", path, exc)
+        return []
     templates = []
-    for d in raw.get("templates", []):
-        if d.get("window", PM_WINDOW) != PM_WINDOW:
-            logger.warning("樣板 %s@%s 窗口 %s ≠ %d，略過（請重新加入）", d["stock_code"], d["end_date"], d.get("window"), PM_WINDOW)
-            continue
-        templates.append(PatternTemplate.from_dict(d))
+    for d in entries:
+        try:
+            if d.get("window", PM_WINDOW) != PM_WINDOW:
+                raise ValueError(f"窗口 {d.get('window')} ≠ {PM_WINDOW}（請重新加入）")
+            t = PatternTemplate.from_dict(d)
+            if len(t.features.price) != PM_WINDOW or len(t.features.scalars) != 3:
+                raise ValueError("特徵長度不符")
+            templates.append(t)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            code = d.get("stock_code", "?") if isinstance(d, dict) else "?"
+            if strict:
+                raise ValueError(f"樣板 {code} 格式錯誤：{exc}") from exc
+            logger.warning("樣板 %s 格式錯誤（%s），略過", code, exc)
     return templates
 
 
@@ -374,6 +401,7 @@ class PatternScanOutput:
     template_count: int
     candidates: int = 0  # 分數 ≥ 門檻的總檔數（推播只列前 PM_TOP_N）
     stale_count: int = 0
+    min_score: float = PM_MIN_SCORE
 
 
 def _process_stock(
@@ -405,10 +433,14 @@ def scan_pattern_match(
     min_score: float = PM_MIN_SCORE,
     top_n: int = PM_TOP_N,
 ) -> PatternScanOutput:
-    templates = list(templates) if templates is not None else load_templates()
+    if templates is None:
+        templates = [t for t in load_templates() if t.enabled]
+    templates = list(templates)
     if not templates:
-        logger.warning("型態相似度比對：沒有樣板（%s），略過；用 scripts/run_pattern_match.py --add 加入", PM_TEMPLATES_PATH)
-        return PatternScanOutput([], {}, end_date or date.today(), bool(trading_day), 0)
+        logger.warning(
+            "型態相似度比對：沒有啟用的樣板（%s），略過；用 scripts/run_pattern_match.py --add / --enable", PM_TEMPLATES_PATH
+        )
+        return PatternScanOutput([], {}, end_date or date.today(), bool(trading_day), 0, min_score=min_score)
     run: ScanRun[PatternHit] = run_market_scan(
         partial(_process_stock, templates=templates, end_date=end_date, min_score=min_score),
         max_workers=max_workers,
@@ -434,4 +466,5 @@ def scan_pattern_match(
         template_count=len(templates),
         candidates=len(ranked),
         stale_count=stale,
+        min_score=min_score,
     )

@@ -1327,13 +1327,14 @@ class TelegramClient:
         metadata: Optional[Dict[str, StockMetadata]] = None,
         chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
         stale_count: int = 0,
+        min_score: float = PM_MIN_SCORE,
     ) -> str:
         meta = metadata or {}
         lines = [
             "🔍 型態相似度比對（以圖搜圖）",
             f"日期：{scan_date}",
             f"⚠️ {PM_NOTE}",
-            f"樣板 {template_count} 個｜≥ {PM_MIN_SCORE:.0f} 分 {candidates} 檔"
+            f"樣板 {template_count} 個｜≥ {min_score:g} 分 {candidates} 檔"
             + (f"，列出前 {len(hits)} 檔" if candidates > len(hits) else ""),
         ]
         if hits:
@@ -1357,6 +1358,7 @@ class TelegramClient:
         metadata: Optional[Dict[str, StockMetadata]] = None,
         chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
         stale_count: int = 0,
+        min_score: float = PM_MIN_SCORE,
         batch_delay: float = 1.0,
     ) -> None:
         if not self.configured:
@@ -1373,6 +1375,7 @@ class TelegramClient:
                 metadata=meta,
                 chip_flows=chip_flows,
                 stale_count=stale_count,
+                min_score=min_score,
             )
         )
         time.sleep(batch_delay)

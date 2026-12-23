@@ -310,11 +310,14 @@ def main() -> int:
 
     pattern_scan = None
     if not args.skip_pattern:
-        pattern_scan = scan_pattern_match(
-            max_workers=args.workers,
-            stock_limit=args.limit,
-            trading_day=scan.is_trading_day,
-        )
+        try:
+            pattern_scan = scan_pattern_match(
+                max_workers=args.workers,
+                stock_limit=args.limit,
+                trading_day=scan.is_trading_day,
+            )
+        except Exception:  # 選用功能，失敗不能拖垮其他策略的推播
+            logger.exception("型態相似度比對失敗，略過")
 
     stock_names = get_stock_list()
     chart_paths = {}
@@ -568,16 +571,20 @@ def main() -> int:
             df = pattern_scan.price_data.get(hit.stock_code)
             if df is None:
                 continue
-            path = plot_pattern_pair(
-                template_df=hit.template.ohlcv,
-                template_label=f"{hit.template.label} {hit.template.note}".strip(),
-                match_df=df,
-                stock_code=hit.stock_code,
-                stock_name=name,
-                score=hit.score,
-                output_path=pattern_output_dir / f"{hit.stock_code}.png",
-                review_notes=hit.review_notes,
-            )
+            try:
+                path = plot_pattern_pair(
+                    template_df=hit.template.ohlcv,
+                    template_label=f"{hit.template.label} {hit.template.note}".strip(),
+                    match_df=df,
+                    stock_code=hit.stock_code,
+                    stock_name=name,
+                    score=hit.score,
+                    output_path=pattern_output_dir / f"{hit.stock_code}.png",
+                    review_notes=hit.review_notes,
+                )
+            except Exception:
+                logger.exception("型態相似度對照圖失敗：%s", hit.stock_code)
+                continue
             pattern_chart_paths[hit.stock_code] = path
             logger.info("型態相似: %s %s | %.0f 分 | 最像 %s", hit.stock_code, name, hit.score, hit.template.id)
 
@@ -844,6 +851,7 @@ def main() -> int:
                     metadata=metadata,
                     chip_flows=chip_flows,
                     stale_count=pattern_scan.stale_count,
+                    min_score=pattern_scan.min_score,
                 )
             )
         return 0
@@ -971,6 +979,7 @@ def main() -> int:
             metadata=metadata,
             chip_flows=chip_flows,
             stale_count=pattern_scan.stale_count,
+            min_score=pattern_scan.min_score,
         )
         logger.info("型態相似度比對 Telegram 推播完成")
 
