@@ -68,13 +68,18 @@ _STATE_LOOKBACK = 80  # 每日判斷狀態時往回重播的 K 棒數
 ACC_MAX_ENTRY_GAP_PCT = 8.0  # 明日開盤高於箱頂超過此 % 不追
 ACC_CLIMAX_VOL_X = 4.0  # 突破日量 > 吃貨窗口均量此倍數＝爆量
 
+# 推播採用的出場（回測 --half-tp）：停損價不變（箱底 −3%）但改盤中觸價；碰 1.5R 先賣一半、剩下收盤破 MA10 出。
+# 回測比原本出場每筆多 +0.3～+1.0%，拿掉最賺 10 筆後平均由負轉正（較不靠少數大漲股）；PF 約 1.5～1.6。
+ACC_HALF_TP_R = 1.5
+ACC_HALF_TP_MAX_HOLD_DAYS = 60
+
 ACC_NOTE = (
-    "觀察名單，非買進訊號。回測 2021/12–2026/12 吃貨後放量突破 n=251："
-    "勝率 56%、扣成本均 +2.6%/筆；2022、2025、2026 約打平"
+    "觀察名單，非買進訊號。回測吃貨後放量突破＋1.5R 先賣一半（扣成本）："
+    "2023/12–2026 勝率 51%、每筆 +3.5%，2021–2023 勝率 54%、每筆 +2.6%；2021、2022、2025 約打平"
 )
 ACC_EXIT_RULE_TEXT = (
-    f"參考出場：收盤跌破箱底 −{ACC_STOP_BUFFER_PCT:g}% 停損；漲 {ACC_TRAIL_ARM_PCT:g}% 後收盤跌破 MA10 出場；"
-    f"最多持有 {ACC_MAX_HOLD_DAYS} 日"
+    f"參考出場：盤中跌破停損價（箱底 −{ACC_STOP_BUFFER_PCT:g}%）全出；碰 {ACC_HALF_TP_R:g}R 停利先賣一半"
+    f"（賣半前只看停損），剩下的收盤跌破 MA10 出場；最多持有 {ACC_HALF_TP_MAX_HOLD_DAYS} 日"
 )
 
 
@@ -214,6 +219,11 @@ def stop_loss_price(setup: AccumulationSignal) -> float:
     return setup.box_low * (1 - ACC_STOP_BUFFER_PCT / 100)
 
 
+def half_tp_price(entry_price: float, stop: float, r: float = ACC_HALF_TP_R) -> float:
+    """先賣一半的停利價 = 買價 + r ×（買價 − 停損價）。"""
+    return entry_price + r * (entry_price - stop)
+
+
 def breakout_volume_x(f: AccFrame, idx: int, setup: AccumulationSignal) -> float:
     """突破日成交量 ÷ 吃貨窗口均量（> 數倍代表爆量）。"""
     window_shares = max(setup.window_avg_lots * SHARES_PER_LOT, _BASE_FLOOR_SHARES)
@@ -265,6 +275,13 @@ class AccumulationAlert:
         return self.setup.box_high * (1 + ACC_MAX_ENTRY_GAP_PCT / 100)
 
     @property
+    def est_half_tp_price(self) -> Optional[float]:
+        """以今日收盤當買價估算的 1.5R 停利價（實際依明日開盤價重算）；收盤不在停損之上則無。"""
+        if not self.close > self.stop_loss_price:
+            return None
+        return round(half_tp_price(self.close, self.stop_loss_price), 2)
+
+    @property
     def review_notes(self) -> List[str]:
         s = self.setup
         notes = [
@@ -278,7 +295,9 @@ class AccumulationAlert:
             if self.is_climax:
                 notes.append(f"⚠️ 爆量突破（>{ACC_CLIMAX_VOL_X:g}× 吃貨均量）")
             notes.append(f"不追高：明日開盤 > {self.max_chase_price:.2f}（箱頂 +{ACC_MAX_ENTRY_GAP_PCT:g}%）不追")
-        notes.append(f"停損：收盤跌破 {self.stop_loss_price:.2f}")
+        notes.append(f"停損：盤中跌破 {self.stop_loss_price:.2f} 全出")
+        if self.is_breakout and self.est_half_tp_price is not None:
+            notes.append(f"{ACC_HALF_TP_R:g}R 停利 ≈ {self.est_half_tp_price:.2f} 先賣一半（依明日開盤價重算）")
         return notes
 
 

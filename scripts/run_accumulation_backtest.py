@@ -7,6 +7,8 @@
   python scripts/run_accumulation_backtest.py --compare       # 4 種規則組合一次比較
   python scripts/run_accumulation_backtest.py --control       # 突破進場 vs 不要求吃貨的對照組
   python scripts/run_accumulation_backtest.py --entry-filters # 突破進場 ± 不追高 / 不追爆量，含對照組
+  python scripts/run_accumulation_backtest.py --breakout --half-tp 1.5   # 1.5R 先賣一半出場（推播採用）
+  python scripts/run_accumulation_backtest.py --compare-exit  # 突破進場：原本出場 vs 1.5R 先賣一半
   python scripts/run_accumulation_backtest.py --scan          # 掃描今日符合的個股
 """
 
@@ -28,6 +30,7 @@ from src.backtest.accumulation_backtest import (  # noqa: E402
     COMPARE_CONFIGS,
     CONTROL_CONFIGS,
     ENTRY_FILTER_CONFIGS,
+    HALF_TP_CONFIGS,
     HISTORY_YEARS,
     AccConfig,
     MFE_THRESHOLDS,
@@ -39,7 +42,7 @@ from src.backtest.accumulation_simulator import FORWARD_HORIZONS, MAX_HOLD_DAYS 
 from src.data.stock_list import get_stock_list  # noqa: E402
 from src.data.stock_metadata import get_stock_metadata  # noqa: E402
 from src.notify.telegram_client import TelegramClient  # noqa: E402
-from src.screener.accumulation import scan_accumulation  # noqa: E402
+from src.screener.accumulation import ACC_HALF_TP_MAX_HOLD_DAYS, scan_accumulation  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -160,7 +163,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--years", type=int, default=HISTORY_YEARS, help="回測年數")
     parser.add_argument("--from", dest="from_date", type=date.fromisoformat, default=None, help="起始日 YYYY-MM-DD")
     parser.add_argument("--to", dest="to_date", type=date.fromisoformat, default=None, help="結束日 YYYY-MM-DD")
-    parser.add_argument("--max-hold", type=int, default=MAX_HOLD_DAYS, help="最長持有交易日")
+    parser.add_argument(
+        "--max-hold",
+        type=int,
+        default=None,
+        help=f"最長持有交易日（預設 {MAX_HOLD_DAYS}；--half-tp 預設 {ACC_HALF_TP_MAX_HOLD_DAYS}）",
+    )
+    parser.add_argument(
+        "--half-tp",
+        type=float,
+        default=None,
+        metavar="R",
+        help="出場改成盤中停損＋碰 R 倍風險先賣一半、剩下收盤破 MA10 出（推播用 1.5）",
+    )
+    parser.add_argument("--compare-exit", action="store_true", help="突破進場：原本出場 vs 1.5R 先賣一半")
     parser.add_argument("--ma60-filter", action="store_true", help="只做 MA60 不往下的訊號")
     parser.add_argument("--breakout", action="store_true", help="等收盤突破箱頂且放量才進場")
     parser.add_argument("--compare", action="store_true", help="一次跑 4 種規則組合並比較")
@@ -176,14 +192,19 @@ def main() -> int:
     args = parse_args()
     if args.scan:
         return run_scan(args)
-    if args.entry_filters:
+    if args.compare_exit:
+        configs = HALF_TP_CONFIGS
+    elif args.entry_filters:
         configs = ENTRY_FILTER_CONFIGS
     elif args.control:
         configs = CONTROL_CONFIGS
     elif args.compare:
         configs = COMPARE_CONFIGS
     else:
-        configs = (AccConfig(args.ma60_filter, args.breakout),)
+        hold = (args.max_hold or ACC_HALF_TP_MAX_HOLD_DAYS) if args.half_tp is not None else None
+        configs = (
+            AccConfig(args.ma60_filter, args.breakout, half_tp_r=args.half_tp, max_hold_days=hold),
+        )
     summaries = run_accumulation_backtest(
         max_workers=args.workers,
         stock_limit=args.limit,
@@ -191,7 +212,7 @@ def main() -> int:
         history_years=args.years,
         start_date=args.from_date,
         end_date=args.to_date,
-        max_hold_days=args.max_hold,
+        max_hold_days=args.max_hold or MAX_HOLD_DAYS,
         configs=configs,
     )
     for summary in summaries.values():

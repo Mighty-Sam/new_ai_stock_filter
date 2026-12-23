@@ -9,6 +9,7 @@
   用來判斷改善是來自「吃貨」還是只是「放量突破箱型」本身（--control）
 - 突破進場過濾（--entry-filters）：max_entry_gap_pct 開盤高於箱頂超過此 % 不追；
   max_breakout_vol_x 突破日量超過吃貨窗口均量此倍數（爆量）不追；被略過的突破同樣用掉該次 setup
+- 出場（--half-tp）：half_tp_r 改用「盤中停損＋碰 1.5R 先賣一半、剩下收盤破 MA10 出」，最長持有 60 日
 """
 
 from __future__ import annotations
@@ -38,6 +39,8 @@ from src.data.price_fetcher import PriceFetcher, _load_price_cache, _save_price_
 from src.data.stock_list import get_stock_list
 from src.screener.accumulation import (
     ACC_BREAKOUT_WAIT_DAYS,
+    ACC_HALF_TP_MAX_HOLD_DAYS,
+    ACC_HALF_TP_R,
     ACC_CLIMAX_VOL_X,
     ACC_MAX_ENTRY_GAP_PCT,
     ACC_WINDOW,
@@ -66,6 +69,11 @@ class AccConfig:
     require_accumulation: bool = True
     max_entry_gap_pct: Optional[float] = None
     max_breakout_vol_x: Optional[float] = None
+    half_tp_r: Optional[float] = None
+    max_hold_days: Optional[int] = None  # 指定時覆蓋 run 的 max_hold_days
+
+    def hold_days(self, default: int) -> int:
+        return self.max_hold_days if self.max_hold_days is not None else default
 
     @property
     def tag(self) -> Optional[str]:
@@ -82,6 +90,10 @@ class AccConfig:
             parts.append(f"gap{self.max_entry_gap_pct:g}")
         if self.max_breakout_vol_x is not None:
             parts.append(f"vol{self.max_breakout_vol_x:g}")
+        if self.half_tp_r is not None:
+            parts.append(f"htp{self.half_tp_r:g}")
+        if self.max_hold_days is not None:
+            parts.append(f"hold{self.max_hold_days}")
         return "_".join(parts) or None
 
     @property
@@ -91,6 +103,10 @@ class AccConfig:
             parts.append(f"不追高>{self.max_entry_gap_pct:g}%")
         if self.max_breakout_vol_x is not None:
             parts.append(f"不追爆量>{self.max_breakout_vol_x:g}×")
+        if self.half_tp_r is not None:
+            parts.append(f"{self.half_tp_r:g}R 先賣一半")
+        if self.max_hold_days is not None:
+            parts.append(f"持有上限 {self.max_hold_days} 日")
         label = " + ".join(parts) or "原始規則（訊號隔日進場）"
         return label if self.require_accumulation else f"對照組：任何窄幅箱型（不要求吃貨）{label}"
 
@@ -105,6 +121,10 @@ CONTROL_CONFIGS = (
     AccConfig(breakout_entry=True),
     AccConfig(breakout_entry=True, require_accumulation=False),
 )
+HALF_TP_CONFIG = AccConfig(
+    breakout_entry=True, half_tp_r=ACC_HALF_TP_R, max_hold_days=ACC_HALF_TP_MAX_HOLD_DAYS
+)
+HALF_TP_CONFIGS = (AccConfig(breakout_entry=True), HALF_TP_CONFIG)
 ENTRY_GAP_PCT = ACC_MAX_ENTRY_GAP_PCT
 BREAKOUT_VOL_X = ACC_CLIMAX_VOL_X
 ENTRY_FILTER_CONFIGS = (
@@ -231,9 +251,10 @@ def backtest_frame(
             f,
             signal,
             benchmark_df,
-            max_hold_days=max_hold_days,
+            max_hold_days=config.hold_days(max_hold_days),
             trigger_idx=trigger_idx,
             max_entry_gap_pct=config.max_entry_gap_pct,
+            half_tp_r=config.half_tp_r,
         )
         if trade is None:
             skipped[skip_reason] += 1
@@ -448,7 +469,7 @@ def save_trades_csv(trades: List[AccumulationTrade], path: Path = TRADES_PATH) -
         fwd = row.pop("fwd_returns")
         for h in FORWARD_HORIZONS:
             row[f"fwd{h}_pct"] = fwd.get(h)
-        for key in ("signal_date", "setup_date", "entry_date", "exit_date"):
+        for key in ("signal_date", "setup_date", "entry_date", "exit_date", "half_exit_date"):
             row[key] = row[key].isoformat() if row[key] else ""
         rows.append(row)
     pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8-sig")
@@ -502,7 +523,8 @@ def run_accumulation_backtest(
     for config in configs:
         trades = sorted(all_trades[config], key=lambda t: (t.signal_date, t.stock_code))
         summary = summarize(
-            trades, skipped[config], baseline, len(universe), stocks_with_data, start_date, end_date, max_hold_days
+            trades, skipped[config], baseline, len(universe), stocks_with_data, start_date, end_date,
+            config.hold_days(max_hold_days),
         )
         summary["scope"] = "full" if is_full else "subset"
         summary["config"] = {"label": config.label, **asdict(config)}

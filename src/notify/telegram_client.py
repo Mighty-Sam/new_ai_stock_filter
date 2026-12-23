@@ -20,8 +20,10 @@ from src.screener.grading import format_a_source_badge
 from src.screener.accumulation import (
     ACC_CLIMAX_VOL_X,
     ACC_EXIT_RULE_TEXT,
+    ACC_HALF_TP_R,
     ACC_MAX_ENTRY_GAP_PCT,
     ACC_NOTE,
+    ACC_STOP_BUFFER_PCT,
     AccumulationAlert,
 )
 from src.screener.cyber_pqc_universe import THEME_LABEL
@@ -1145,7 +1147,12 @@ class TelegramClient:
             f"{s.window_avg_lots:,.0f} 張（{s.vol_ratio:.0f}×）",
         ]
         if alert.is_breakout:
-            lines.append(f"   停損：收盤跌破 {alert.stop_loss_price:.2f}（箱底 −3%）")
+            lines.append(f"   停損：盤中跌破 {alert.stop_loss_price:.2f} 全出（箱底 −{ACC_STOP_BUFFER_PCT:g}%）")
+            if alert.est_half_tp_price is not None:
+                lines.append(
+                    f"   🎯 {ACC_HALF_TP_R:g}R 停利 ≈ {alert.est_half_tp_price:.2f} 先賣一半"
+                    "（以今日收盤估算，依明日開盤價重算）"
+                )
             lines.append(
                 f"   不追高：明日開盤 > {alert.max_chase_price:.2f}（箱頂 +{ACC_MAX_ENTRY_GAP_PCT:g}%）不追"
             )
