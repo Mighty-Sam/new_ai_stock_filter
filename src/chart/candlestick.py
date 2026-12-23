@@ -371,3 +371,79 @@ def plot_backtest_candlestick(
     fig.savefig(out, dpi=150, bbox_inches="tight", facecolor="#1a1a1a")
     plt.close(fig)
     return out
+
+
+def _with_mas(df: pd.DataFrame, periods=(5, 20, 60)) -> pd.DataFrame:
+    out = df.copy()
+    for p in periods:
+        out[f"ma{p}"] = out["close"].rolling(p, min_periods=p).mean()
+    return out
+
+
+def _draw_panel(ax_price, ax_vol, plot_df: pd.DataFrame, title: str, cjk_font: Optional[FontProperties]) -> None:
+    """在指定的兩個 axes 畫 K 棒、MA5/20/60 與成交量（plot_pattern_pair 用）。"""
+    x = range(len(plot_df))
+    for i, (_, row) in enumerate(plot_df.iterrows()):
+        o, h, l, c = row["open"], row["high"], row["low"], row["close"]
+        color = "#EF5350" if c >= o else "#26A69A"
+        ax_price.plot([i, i], [l, h], color=color, linewidth=0.8)
+        body_h = abs(c - o)
+        ax_price.add_patch(
+            Rectangle((i - 0.35, min(o, c)), 0.7, body_h if body_h > 0 else 0.01,
+                      facecolor=color, edgecolor=color, linewidth=0.5)
+        )
+        if body_h == 0:
+            ax_price.hlines(c, i - 0.35, i + 0.35, color=color, linewidth=1.0)
+    for ma_col in ("ma5", "ma20", "ma60"):
+        if ma_col in plot_df.columns:
+            ax_price.plot(x, plot_df[ma_col], color=MA_COLORS[ma_col], linewidth=1.2, label=MA_LABELS[ma_col])
+    if cjk_font is not None:
+        ax_price.set_title(title, fontsize=12, fontproperties=cjk_font)
+    else:
+        ax_price.set_title(title, fontsize=12)
+    ax_price.legend(loc="upper left", fontsize=7)
+    ax_price.grid(True, alpha=0.2)
+    vol_colors = ["#EF5350" if r["close"] >= r["open"] else "#26A69A" for _, r in plot_df.iterrows()]
+    ax_vol.bar(x, plot_df["volume"], color=vol_colors, alpha=0.7)
+    ax_vol.grid(True, alpha=0.2)
+    step = max(1, len(plot_df) // 6)
+    tick_idx = list(range(0, len(plot_df), step))
+    ax_vol.set_xticks(tick_idx)
+    ax_vol.set_xticklabels([plot_df.index[i].strftime("%y/%m/%d") for i in tick_idx], rotation=45, fontsize=7)
+    ax_price.set_xticks(tick_idx)
+    ax_price.set_xticklabels([])
+
+
+def plot_pattern_pair(
+    template_df: pd.DataFrame,
+    template_label: str,
+    match_df: pd.DataFrame,
+    stock_code: str,
+    stock_name: str,
+    score: float,
+    output_path: Path,
+    window: int = 60,
+    review_notes: Optional[list[str]] = None,
+) -> Path:
+    """型態相似度比對：左邊樣板窗口、右邊命中股最近 window 根（均線先用完整資料算好再截取）。"""
+    left = _with_mas(template_df).tail(window)
+    right = _with_mas(match_df).tail(window)
+    if left.empty or right.empty:
+        raise ValueError("無資料可繪圖")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.style.use("dark_background")
+    cjk_font = _setup_cjk_font()
+    fig, axes = plt.subplots(2, 2, figsize=(14, 7), gridspec_kw={"height_ratios": [3, 1]})
+    _draw_panel(axes[0][0], axes[1][0], left, f"樣板 {template_label}", cjk_font)
+    match_date = right.index[-1].strftime("%Y/%m/%d")
+    _draw_panel(axes[0][1], axes[1][1], right, f"{stock_code} {stock_name} — {match_date}（{score:.0f} 分）", cjk_font)
+    if review_notes:
+        props = dict(boxstyle="round,pad=0.4", facecolor="#2a2a2a", alpha=0.85, edgecolor="#666")
+        kwargs = dict(transform=axes[0][1].transAxes, fontsize=7, color="#ddd", va="bottom", ha="left", bbox=props)
+        if cjk_font is not None:
+            kwargs["fontproperties"] = cjk_font
+        axes[0][1].text(0.02, 0.02, "\n".join(review_notes[:4]), **kwargs)
+    plt.tight_layout()
+    fig.savefig(output_path, dpi=130, bbox_inches="tight", facecolor="#1a1a1a")
+    plt.close(fig)
+    return output_path

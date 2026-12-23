@@ -27,6 +27,7 @@ from src.screener.accumulation import (
     AccumulationAlert,
 )
 from src.screener.cyber_pqc_universe import THEME_LABEL
+from src.screener.pattern_match import PM_MIN_SCORE, PM_NOTE, PatternHit
 from src.screener.high_base import (
     EXIT_RULE_TEXT,
     HB_EARLY_BLACK_BODY_PCT,
@@ -1244,5 +1245,105 @@ class TelegramClient:
             flow = chips.get(a.stock_code)
             if flow is not None:
                 caption_lines.append(format_chip_line(flow, indent=False))
+            self.send_photo(path, caption="\n".join(caption_lines))
+            time.sleep(batch_delay)
+
+    # ---------------------------------------------------------------- 型態相似度比對
+
+    def _format_pattern_line(
+        self,
+        hit: PatternHit,
+        index: int,
+        stock_names: Dict[str, str],
+        metadata: Dict[str, StockMetadata],
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+    ) -> str:
+        name = stock_names.get(hit.stock_code, "")
+        c = hit.components
+        lines = [
+            f"{index}. {hit.stock_code} {name}｜{hit.score:.0f} 分（最像 {hit.template.label}"
+            + (f" {hit.template.note}" if hit.template.note else "")
+            + "）",
+            f"   收盤 {hit.close:.2f} | 量 {hit.volume_lots:,.0f} 張 | 均線差距 {hit.ma_spread_pct:.1f}%"
+            f" | 距 60 日高 {hit.vs_high_pct:+.1f}%",
+            self._format_industry_line(hit.stock_code, metadata),
+            f"   價格 {c['price'] * 100:.0f}｜量能 {c['volume'] * 100:.0f}｜均線糾結 {c['ma_spread'] * 100:.0f}"
+            f"｜振幅/位置 {c['scalars'] * 100:.0f}",
+        ]
+        flow = (chip_flows or {}).get(hit.stock_code)
+        if flow is not None:
+            lines.append(format_chip_line(flow))
+        return "\n".join(lines)
+
+    def format_pattern_summary(
+        self,
+        hits: List[PatternHit],
+        stock_names: Dict[str, str],
+        scan_date: str,
+        template_count: int,
+        candidates: int = 0,
+        metadata: Optional[Dict[str, StockMetadata]] = None,
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+        stale_count: int = 0,
+    ) -> str:
+        meta = metadata or {}
+        lines = [
+            "🔍 型態相似度比對（以圖搜圖）",
+            f"日期：{scan_date}",
+            f"⚠️ {PM_NOTE}",
+            f"樣板 {template_count} 個｜≥ {PM_MIN_SCORE:.0f} 分 {candidates} 檔"
+            + (f"，列出前 {len(hits)} 檔" if candidates > len(hits) else ""),
+        ]
+        if hits:
+            lines.append("")
+            for i, h in enumerate(hits, 1):
+                lines.append(self._format_pattern_line(h, i, stock_names, meta, chip_flows))
+        else:
+            lines += ["", "今日沒有與樣板相似的個股。"]
+        if stale_count:
+            lines.append(f"⚠️ {stale_count} 檔資料未更新到今日，未列入")
+        return "\n".join(lines)
+
+    def notify_pattern_results(
+        self,
+        hits: List[PatternHit],
+        stock_names: Dict[str, str],
+        chart_paths: Dict[str, Path],
+        scan_date: str,
+        template_count: int,
+        candidates: int = 0,
+        metadata: Optional[Dict[str, StockMetadata]] = None,
+        chip_flows: Optional[Dict[str, InstitutionalFlow]] = None,
+        stale_count: int = 0,
+        batch_delay: float = 1.0,
+    ) -> None:
+        if not self.configured:
+            logger.warning("Telegram 未設定")
+            return
+        meta = metadata or {}
+        self.send_message(
+            self.format_pattern_summary(
+                hits,
+                stock_names,
+                scan_date,
+                template_count,
+                candidates=candidates,
+                metadata=meta,
+                chip_flows=chip_flows,
+                stale_count=stale_count,
+            )
+        )
+        time.sleep(batch_delay)
+        for h in hits:
+            path = chart_paths.get(h.stock_code)
+            if not path or not path.exists():
+                continue
+            name = stock_names.get(h.stock_code, h.stock_code)
+            caption_lines = [
+                f"🔍 型態相似 {h.stock_code} {name}（{h.score:.0f} 分）",
+                self._format_industry_caption(h.stock_code, meta),
+                *h.review_notes,
+                "⚠️ 觀察名單，非買進訊號",
+            ]
             self.send_photo(path, caption="\n".join(caption_lines))
             time.sleep(batch_delay)

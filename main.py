@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 
 from src.backtest.historical import get_or_run_backtest
 from src.backtest.tracker import ForwardTracker
-from src.chart.candlestick import plot_candlestick
+from src.chart.candlestick import plot_candlestick, plot_pattern_pair
 from src.chart.cohort_charts import build_cohort_charts
 from src.data.institutional import fetch_institutional_flows
 from src.data.stock_list import get_stock_list
@@ -23,6 +23,7 @@ from src.screener.accumulation import scan_accumulation
 from src.screener.high_base import scan_high_base
 from src.screener.limit_up_contraction import scan_limit_up_contraction
 from src.screener.optimized_filter import filter_optimized
+from src.screener.pattern_match import scan_pattern_match
 from src.screener.scanner import scan_market
 from src.screener.sector_summary import format_rotation_block, format_theme_rotation_block
 from src.screener.shadow_reversal import scan_shadow_reversal
@@ -108,6 +109,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="略過量增價平吃貨 → 放量突破選股",
     )
+    parser.add_argument(
+        "--skip-pattern",
+        action="store_true",
+        help="略過型態相似度比對（以圖搜圖，樣板見 data/pattern_templates.json）",
+    )
     return parser.parse_args()
 
 
@@ -126,6 +132,7 @@ def main() -> int:
     spr_output_dir = output_dir / "strong_pullback_recovery"
     high_base_output_dir = output_dir / "high_base"
     accumulation_output_dir = output_dir / "accumulation"
+    pattern_output_dir = output_dir / "pattern_match"
     cohort_output_dir = output_dir / "cohort"
     ma_output_dir.mkdir(parents=True, exist_ok=True)
     theme_output_dir.mkdir(parents=True, exist_ok=True)
@@ -136,6 +143,7 @@ def main() -> int:
     spr_output_dir.mkdir(parents=True, exist_ok=True)
     high_base_output_dir.mkdir(parents=True, exist_ok=True)
     accumulation_output_dir.mkdir(parents=True, exist_ok=True)
+    pattern_output_dir.mkdir(parents=True, exist_ok=True)
     cohort_output_dir.mkdir(parents=True, exist_ok=True)
 
     metadata = get_stock_metadata()
@@ -226,6 +234,14 @@ def main() -> int:
             trading_day=scan.is_trading_day,
         )
 
+    pattern_scan = None
+    if not args.skip_pattern:
+        pattern_scan = scan_pattern_match(
+            max_workers=args.workers,
+            stock_limit=args.limit,
+            trading_day=scan.is_trading_day,
+        )
+
     stock_names = get_stock_list()
     chart_paths = {}
     theme_chart_paths = {}
@@ -236,6 +252,7 @@ def main() -> int:
     spr_chart_paths = {}
     high_base_chart_paths = {}
     accumulation_chart_paths = {}
+    pattern_chart_paths = {}
 
     for graded in results:
         result = graded.result
@@ -471,6 +488,25 @@ def main() -> int:
                 acc.stop_loss_price,
             )
 
+    if pattern_scan is not None:
+        for hit in pattern_scan.hits:
+            name = stock_names.get(hit.stock_code, "")
+            df = pattern_scan.price_data.get(hit.stock_code)
+            if df is None:
+                continue
+            path = plot_pattern_pair(
+                template_df=hit.template.ohlcv,
+                template_label=f"{hit.template.label} {hit.template.note}".strip(),
+                match_df=df,
+                stock_code=hit.stock_code,
+                stock_name=name,
+                score=hit.score,
+                output_path=pattern_output_dir / f"{hit.stock_code}.png",
+                review_notes=hit.review_notes,
+            )
+            pattern_chart_paths[hit.stock_code] = path
+            logger.info("型態相似: %s %s | %.0f 分 | 最像 %s", hit.stock_code, name, hit.score, hit.template.id)
+
     scan_date_str = scan.scan_date.strftime("%Y/%m/%d")
 
     tracker = ForwardTracker()
@@ -497,6 +533,7 @@ def main() -> int:
     accumulation_codes = (
         [a.stock_code for a in accumulation_scan.breakouts] if accumulation_scan else []
     )
+    pattern_codes = [h.stock_code for h in pattern_scan.hits] if pattern_scan else []
     chip_codes = sorted(
         set(
             push_codes
@@ -508,6 +545,7 @@ def main() -> int:
             + spr_codes
             + high_base_codes
             + accumulation_codes
+            + pattern_codes
         )
     )
     chip_flows = fetch_institutional_flows(chip_codes, end_date=scan.scan_date)
@@ -718,6 +756,22 @@ def main() -> int:
                     stale_count=accumulation_scan.stale_count,
                 )
             )
+
+        if pattern_scan is not None:
+            print()
+            logger.info("Dry run 型態相似度比對：%d 檔", len(pattern_scan.hits))
+            print(
+                client.format_pattern_summary(
+                    pattern_scan.hits,
+                    stock_names,
+                    scan_date_str,
+                    pattern_scan.template_count,
+                    candidates=pattern_scan.candidates,
+                    metadata=metadata,
+                    chip_flows=chip_flows,
+                    stale_count=pattern_scan.stale_count,
+                )
+            )
         return 0
 
     client = TelegramClient()
@@ -831,6 +885,20 @@ def main() -> int:
             stale_count=accumulation_scan.stale_count,
         )
         logger.info("量增價平吃貨 Telegram 推播完成")
+
+    if pattern_scan is not None and pattern_scan.template_count:
+        client.notify_pattern_results(
+            hits=pattern_scan.hits,
+            stock_names=stock_names,
+            chart_paths=pattern_chart_paths,
+            scan_date=scan_date_str,
+            template_count=pattern_scan.template_count,
+            candidates=pattern_scan.candidates,
+            metadata=metadata,
+            chip_flows=chip_flows,
+            stale_count=pattern_scan.stale_count,
+        )
+        logger.info("型態相似度比對 Telegram 推播完成")
 
     if theme_scan is not None:
         client.notify_theme_results(

@@ -36,3 +36,5 @@ data/shareholding.json
 .DS_Store
 data/accumulation_backtest_*.json
 data/accumulation_backtest_*.csv
+data/pattern_match_backtest_*.json
+data/pattern_match_backtest_*.csv
