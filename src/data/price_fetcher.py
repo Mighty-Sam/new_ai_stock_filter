@@ -184,10 +184,48 @@ def _load_price_cache(stock_code: str) -> Optional[pd.DataFrame]:
         return None
 
 
+CACHE_MERGE_MAX_GAP_DAYS = 10
+PRICE_COLUMNS = ["open", "high", "low", "close"]
+
+
+def merge_price_history(old: Optional[pd.DataFrame], new: pd.DataFrame) -> pd.DataFrame:
+    """把舊快取中早於 new 起點的歷史接在 new 前面，避免短區間抓取蓋掉長歷史。
+
+    重疊區以 new 為準；舊段價格乘上第一個重疊日的 new/old 收盤比，讓還權價在接縫處連續
+    （除權息後 yfinance 會整段重新還權）。沒有重疊且缺口超過 CACHE_MERGE_MAX_GAP_DAYS 天就不合併，
+    以免中間少一段資料。價格為空值的列（例如只有成交量）一律丟掉。
+    """
+    new = new.dropna(subset=PRICE_COLUMNS)
+    if old is None or old.empty or new.empty:
+        return new
+    old = old.dropna(subset=PRICE_COLUMNS)
+    older = old[old.index < new.index[0]]
+    if older.empty:
+        return new
+    common = old.index.intersection(new.index)
+    common = common[(old.loc[common, "close"] > 0).to_numpy()]
+    if len(common) > 0:
+        d0 = common[0]
+        ratio = float(new.at[d0, "close"] / old.at[d0, "close"])
+    elif (new.index[0] - old.index[-1]).days <= CACHE_MERGE_MAX_GAP_DAYS:
+        ratio = 1.0
+    else:
+        return new
+    older = older.copy()
+    older[PRICE_COLUMNS] = older[PRICE_COLUMNS] * ratio
+    return pd.concat([older, new]).sort_index()
+
+
 def _save_price_cache(stock_code: str, df: pd.DataFrame) -> None:
     PRICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     path = PRICE_CACHE_DIR / f"{stock_code}.parquet"
-    df.to_parquet(path)
+    old = None
+    if path.exists():
+        try:
+            old = pd.read_parquet(path)
+        except Exception:
+            old = None
+    merge_price_history(old, df).to_parquet(path)
 
 
 class PriceFetcher:
