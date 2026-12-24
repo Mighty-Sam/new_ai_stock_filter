@@ -9,6 +9,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import pandas as pd
 from dotenv import load_dotenv
 
 from src.backtest.historical import get_or_run_backtest
@@ -16,10 +17,12 @@ from src.backtest.tracker import ForwardTracker
 from src.chart.candlestick import plot_candlestick, plot_pattern_pair
 from src.chart.cohort_charts import build_cohort_charts
 from src.data.institutional import fetch_institutional_flows
+from src.data.price_fetcher import PriceFetcher
 from src.data.stock_list import get_stock_list
 from src.data.stock_metadata import get_stock_metadata, lookup_metadata
 from src.notify.telegram_client import TelegramClient
 from src.screener.accumulation import scan_accumulation
+from src.screener.base_retest import latest_hits, scan_base_retest
 from src.screener.high_base import scan_high_base
 from src.screener.limit_up_contraction import scan_limit_up_contraction
 from src.screener.optimized_filter import filter_optimized
@@ -115,6 +118,11 @@ def parse_args() -> argparse.Namespace:
         help="略過型態相似度比對（以圖搜圖，樣板見 data/pattern_templates.json）",
     )
     parser.add_argument(
+        "--skip-base-retest",
+        action="store_true",
+        help="預設流程中略過三重底回踩（登記版）掃描與推播",
+    )
+    parser.add_argument(
         "--all-strategies",
         action="store_true",
         help=(
@@ -123,6 +131,47 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     return parser.parse_args()
+
+
+def run_base_retest(args: argparse.Namespace, stock_names: dict) -> None:
+    """三重底回踩（登記版，保留期 2017-03～2021-12 PF 2.04）：今日訊號 + 觀察名單。"""
+    if args.skip_base_retest:
+        return
+    try:
+        output_dir = Path(args.output_dir) / "base_retest"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        scan = scan_base_retest(max_workers=args.workers, stock_limit=args.limit, trading_day=True)
+        hits = latest_hits(scan)
+        scan_date = max((h.as_of for h in hits), default=scan.scan_date.isoformat())
+        if hits:
+            pd.DataFrame([h.to_dict() for h in hits]).to_csv(output_dir / f"base_retest_{scan_date}.csv", index=False)
+        chart_paths = {}
+        fetcher = PriceFetcher()
+        for h in hits:
+            if h.kind != "signal":
+                continue
+            df = fetcher.fetch(h.code, days=200)
+            if df is not None:
+                chart_paths[h.code] = plot_candlestick(
+                    df=df,
+                    stock_code=h.code,
+                    stock_name=stock_names.get(h.code, ""),
+                    signal_date=pd.Timestamp(h.k_date),
+                    output_path=output_dir / f"{h.code}.png",
+                )
+        logger.info(
+            "三重底回踩：訊號 %d 檔、觀察 %d 檔",
+            sum(h.kind == "signal" for h in hits),
+            sum(h.kind == "setup" for h in hits),
+        )
+        client = TelegramClient()
+        date_label = scan_date.replace("-", "/")
+        if args.dry_run:
+            print(client.format_base_retest_summary(hits, stock_names, date_label))
+            return
+        client.notify_base_retest_results(hits, stock_names, date_label, chart_paths=chart_paths)
+    except Exception:  # 不影響前面已完成的推播
+        logger.exception("三重底回踩掃描失敗")
 
 
 def run_high_win_only(args: argparse.Namespace) -> int:
@@ -184,8 +233,9 @@ def run_high_win_only(args: argparse.Namespace) -> int:
     logger.info("高檔收斂 %d 檔，其中高勝率組合 %d 檔", len(scan.all_hits), len(picks))
     if args.dry_run:
         print(client.format_high_base_summary(**common))
-        return 0
-    client.notify_high_base_results(chart_paths=chart_paths, **common)
+    else:
+        client.notify_high_base_results(chart_paths=chart_paths, **common)
+    run_base_retest(args, stock_names)
     return 0
 
 

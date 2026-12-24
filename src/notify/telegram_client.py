@@ -26,6 +26,7 @@ from src.screener.accumulation import (
     ACC_STOP_BUFFER_PCT,
     AccumulationAlert,
 )
+from src.screener.base_retest import HOLD_DAYS as BR_HOLD_DAYS, BaseRetestHit
 from src.screener.cyber_pqc_universe import THEME_LABEL
 from src.screener.pattern_match import PM_MIN_SCORE, PM_NOTE, PatternHit
 from src.screener.high_base import (
@@ -1003,6 +1004,72 @@ class TelegramClient:
         if picks:
             lines += ["", HB_HIGH_WIN_EXIT_TEXT]
         return "\n".join(lines)
+
+    @staticmethod
+    def _dry_label(hit: BaseRetestHit) -> str:
+        if hit.vol_dry is None:
+            return "量縮：資料不足"
+        return f"量縮：{'是' if hit.vol_dry else '否'}（{hit.base_vol_ratio:.2f}）"
+
+    def format_base_retest_summary(
+        self,
+        hits: List[BaseRetestHit],
+        stock_names: Dict[str, str],
+        scan_date: str,
+        max_setups: int = 15,
+    ) -> str:
+        """三重底回踩（登記版）：今日訊號 + 觀察名單。"""
+        signals = sorted((h for h in hits if h.kind == "signal"), key=lambda h: h.risk_pct)
+        setups = sorted((h for h in hits if h.kind == "setup"), key=lambda h: h.days_left)
+        lines = [
+            "📐 三重底回踩｜登記版",
+            f"日期：{scan_date}",
+            "⚠️ 回測 2017–2026 扣成本 PF 2.0–2.6，但 2010–2017 PF 0.43（大盤不漲時失效）。"
+            "每筆控制風險；最近 20 筆 PF < 1 先暫停。",
+            "",
+            f"【今日訊號】{len(signals)} 檔：明天開盤買（開盤鎖漲停不追），停損＝回踩低點，"
+            f"持有 {BR_HOLD_DAYS} 個交易日收盤出",
+        ]
+        for i, h in enumerate(signals, 1):
+            lines += [
+                f"{i}. {h.code} {stock_names.get(h.code, '')}｜收盤 {h.close:.2f}",
+                f"   停損 {h.pull_low:.2f}（以收盤估 -{h.risk_pct:.1f}%）",
+                f"   突破 {h.x_date[5:].replace('-', '/')}｜底部 {h.base_range:.0f}%｜回踩 {h.pullback_pct:.0f}%"
+                f"｜{self._dry_label(h)}",
+            ]
+        lines += ["", f"【觀察名單】{len(setups)} 檔：收盤站上觸發價即成訊號，收盤跌破作廢價取消"]
+        for i, h in enumerate(setups[:max_setups], 1):
+            gap = (h.post_high / h.close - 1) * 100
+            lines.append(
+                f"{i}. {h.code} {stock_names.get(h.code, '')}｜收盤 {h.close:.2f}｜觸發 > {h.post_high:.2f}"
+                f"（{gap:+.1f}%）｜作廢 < {h.floor:.2f}｜剩 {h.days_left} 天｜{self._dry_label(h)}"
+            )
+        if len(setups) > max_setups:
+            lines.append(f"... 其餘 {len(setups) - max_setups} 檔")
+        lines += ["", "量縮＝底部 60 天均量 ≤ 再往前 120 天均量；尚未驗證，只做記錄，不影響是否進場。"]
+        return "\n".join(lines)
+
+    def notify_base_retest_results(
+        self,
+        hits: List[BaseRetestHit],
+        stock_names: Dict[str, str],
+        scan_date: str,
+        chart_paths: Optional[Dict[str, Path]] = None,
+        batch_delay: float = 1.0,
+    ) -> None:
+        if not self.configured:
+            logger.warning("Telegram 未設定")
+            return
+        self.send_message(self.format_base_retest_summary(hits, stock_names, scan_date))
+        for h in hits:
+            path = (chart_paths or {}).get(h.code)
+            if h.kind != "signal" or path is None or not path.exists():
+                continue
+            time.sleep(batch_delay)
+            self.send_photo(
+                path,
+                caption=f"📐 {h.code} {stock_names.get(h.code, '')}｜三重底回踩訊號｜停損 {h.pull_low:.2f}",
+            )
 
     def notify_high_base_results(
         self,

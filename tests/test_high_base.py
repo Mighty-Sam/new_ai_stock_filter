@@ -327,6 +327,7 @@ def test_run_high_win_only_dry_run_prints_only_high_win(monkeypatch, tmp_path, c
     monkeypatch.setattr(main, "get_stock_list", lambda: {"6590": "普鴻", "1111": "測試"})
     flows_for = []
     monkeypatch.setattr(main, "fetch_institutional_flows", lambda codes, end_date: flows_for.append(codes) or {})
+    monkeypatch.setattr(main, "scan_base_retest", lambda **kw: _empty_base_retest_run())
     monkeypatch.setattr("sys.argv", ["main.py", "--dry-run", "--output-dir", str(tmp_path)])
     args = main.parse_args()
     assert main.run_high_win_only(args) == 0
@@ -334,6 +335,27 @@ def test_run_high_win_only_dry_run_prints_only_high_win(monkeypatch, tmp_path, c
     assert "🎯 高檔收斂｜高勝率組合" in text
     assert "6590 普鴻" in text and "1111 測試" not in text
     assert flows_for == [["6590"]]
+    assert "📐 三重底回踩｜登記版" in text
+
+
+def _empty_base_retest_run():
+    from src.screener.scan_runner import ScanRun
+
+    return ScanRun(results=[], price_data={}, scan_date=date(2026, 12, 24), is_trading_day=True, total_codes=0)
+
+
+def test_run_high_win_only_can_skip_base_retest(monkeypatch, tmp_path, capsys):
+    import main
+
+    out = hb.HighBaseScanOutput([], [], [], {}, date(2026, 12, 24), is_trading_day=True)
+    monkeypatch.setattr(main, "get_stock_metadata", lambda: {})
+    monkeypatch.setattr(main, "scan_high_base", lambda **kw: out)
+    monkeypatch.setattr(main, "get_stock_list", lambda: {})
+    monkeypatch.setattr(main, "fetch_institutional_flows", lambda codes, end_date: {})
+    monkeypatch.setattr(main, "scan_base_retest", lambda **kw: (_ for _ in ()).throw(AssertionError("不該掃描")))
+    monkeypatch.setattr("sys.argv", ["main.py", "--dry-run", "--skip-base-retest", "--output-dir", str(tmp_path)])
+    assert main.run_high_win_only(main.parse_args()) == 0
+    assert "三重底回踩" not in capsys.readouterr().out
 
 
 def test_run_high_win_only_skips_non_trading_day(monkeypatch, tmp_path):

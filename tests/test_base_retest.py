@@ -56,3 +56,28 @@ def test_invalidated_when_close_below_floor(frame):
 
 def test_short_history_returns_empty(frame):
     assert find_base_retest(frame.iloc[:50], "2327") == []
+
+
+def test_telegram_summary_lists_signal_and_setup(frame):
+    from src.notify.telegram_client import TelegramClient
+
+    hits = _hits(frame, "2026-05-04") + _hits(frame, "2026-04-30")
+    text = TelegramClient(bot_token="x", chat_id="y").format_base_retest_summary(
+        hits, {"2327": "國巨"}, "2026/05/04"
+    )
+    assert "【今日訊號】1 檔" in text
+    assert "2327 國巨｜收盤" in text
+    assert "停損 287.44" in text
+    assert "【觀察名單】1 檔" in text
+    assert "觸發 > 334.10" in text
+    assert "量縮：否（1.13）" in text
+
+
+def test_latest_hits_drops_stale_stocks(frame):
+    from src.screener.base_retest import latest_hits
+    from src.screener.scan_runner import ScanRun
+
+    fresh = _hits(frame, "2026-05-04")
+    stale = _hits(frame, "2026-04-30")
+    run = ScanRun(results=[fresh, stale], price_data={}, scan_date=None, is_trading_day=True, total_codes=2)
+    assert [h.kind for h in latest_hits(run)] == ["signal"]

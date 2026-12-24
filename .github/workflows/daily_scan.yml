@@ -75,4 +75,6 @@ jobs:
           path: |
             output/*.png
             output/volume_surge/*.png
+            output/base_retest/*.png
+            output/base_retest/*.csv
           retention-days: 7

@@ -43,6 +43,8 @@ MAX_WAIT = 30
 HOLD_DAYS = 20
 VOL_DRY_MAX = 1.0
 FETCH_DAYS = 420
+FULL_ROWS = 260  # 約一年，量縮比（60 根 vs 前 120 根）才算得完整
+MIN_ROWS = BASE_DAYS + 40
 
 
 @dataclass
@@ -167,7 +169,10 @@ def find_base_retest(df: pd.DataFrame, code: str = "") -> List[BaseRetestHit]:
 def _process_stock(code: str, fetcher: PriceFetcher, end_date: Optional[date] = None
                    ) -> Tuple[str, Optional[List[BaseRetestHit]], Optional[pd.DataFrame]]:
     try:
-        df = fetcher.fetch(code, days=FETCH_DAYS, end_date=end_date, min_rows=BASE_DAYS + 22)
+        # 先要求約一年的資料（快取不足會補抓）；新上市股票不到一年就退回較短門檻，照樣掃描
+        df = fetcher.fetch(code, days=FETCH_DAYS, end_date=end_date, min_rows=FULL_ROWS)
+        if df is None:
+            df = fetcher.fetch(code, days=FETCH_DAYS, end_date=end_date, min_rows=MIN_ROWS)
     except Exception as exc:  # 單檔失敗不影響整體
         logger.debug("%s 抓價失敗：%s", code, exc)
         return code, None, None
@@ -178,11 +183,22 @@ def _process_stock(code: str, fetcher: PriceFetcher, end_date: Optional[date] = 
 
 
 def scan_base_retest(max_workers: int = 8, stock_limit: Optional[int] = None,
-                     end_date: Optional[date] = None) -> ScanRun[List[BaseRetestHit]]:
+                     end_date: Optional[date] = None, trading_day: Optional[bool] = None
+                     ) -> ScanRun[List[BaseRetestHit]]:
     return run_market_scan(
         partial(_process_stock, end_date=end_date),
         max_workers=max_workers,
         stock_limit=stock_limit,
         end_date=end_date,
         desc="三重底回踩掃描",
+        trading_day=trading_day,
     )
+
+
+def latest_hits(run: ScanRun[List[BaseRetestHit]]) -> List[BaseRetestHit]:
+    """攤平結果，只留資料日期等於最新交易日的（停牌或抓價落後的股票不列入）。"""
+    hits = [h for hs in run.results for h in hs]
+    if not hits:
+        return []
+    newest = max(h.as_of for h in hits)
+    return [h for h in hits if h.as_of == newest]
