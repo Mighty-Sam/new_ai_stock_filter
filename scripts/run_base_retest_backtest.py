@@ -13,6 +13,19 @@
   停損：--stop klow（K 日最低，預設）/ pull（回踩最低）；盤中觸及即出，跳空低開以開盤價出
   出場：持有 hold 根（含進場日）收盤出；--trail ma10/ma20：收盤跌破該均線即以收盤出，hold 為最長持有
   --rev-yoy-min：K 日已公布最新月營收年增 ≥ 值%（data/cache/revenue_mops.parquet，可得日 = 次月 10 日）
+  --base-vol-max：打底量縮，底部 60 根均量 / 再往前 120 根均量 ≤ 值（往前不足 21 根則不成立）
+  --prices-dir：價格快取資料夾（預設 data/cache/prices）
+  --pullback black：回踩改為 X 後第一根黑 K（收 < 開）B，K 為 B 之後第一根 收盤 ≥ B 開盤；X 後 MAX_WAIT 根內；
+        途中收盤 < 底部最高×RETEST_FLOOR 作廢；pull 停損 = B..K 最低
+  --pullback nblack --black-n N：X 後累計 N 根黑 K（不必連續）後，第一根紅 K（收 > 開）且收盤 ≥ 最近一根黑 K 收盤為 K；
+        X 後 MAX_WAIT 根內；作廢同上；pull 停損 = 第一根黑 K..K 最低
+  --pullback doji：X 後 MAX_WAIT 根內，第一根「十字星」D（實體 ≤ 收盤 1% 且 ≤ 高低差 25%）且 D 最低 ≤ 底部最高×1.03；
+        途中收盤 < 底部最高×RETEST_FLOOR 作廢；D+1 開盤進場；pull 停損 = X+1..D 最低
+        --doji-after-drop P：另要求 D 前一根是黑 K 且收盤較前一日跌 ≥ P%
+  --wave-vol bottoms：底部以三個底各段起點切波（底部起點→第2底、第2底→第3底…→X），各波均量逐波遞減
+  --wave-vol thirds：底部 60 根切三等份，均量逐段遞減
+  --limit-at-h：（只配預設 pct 回踩）K 成立後 LIMIT_WAIT 根內掛單買在 H；最低 ≤ H 即成交（價 = min(開盤, H)），
+        開盤 ≤ 停損則取消；等不到不買；持有從成交日起算
 對照組 --control breakout：底部（含三個底條件，除非 --no-triple）+ X 日成立，X+1 開盤買，停損 X 日最低。
 只在 [start, end] 內進場。統計扣 0.585% 來回成本。
 """
@@ -38,6 +51,7 @@ BOTTOM_GAP = 10
 PULLBACK_MIN = 0.08
 RETEST_FLOOR = 0.90
 MAX_WAIT = 30
+LIMIT_WAIT = 10
 REVENUE_PATH = Path("data/cache/revenue_mops.parquet")
 
 
@@ -60,9 +74,9 @@ def _load(path: str) -> pd.DataFrame | None:
     return df if len(df) > BASE_DAYS + 40 else None
 
 
-def _simulate(o, h, l, c, e, stop, hold, trail=None):
+def _simulate(o, h, l, c, e, stop, hold, trail=None, entry=None):
     n = len(c)
-    entry = o[e]
+    entry = o[e] if entry is None else entry
     if entry <= stop or e + hold - 1 > n - 1:
         return None
     last = e + hold - 1
@@ -84,7 +98,7 @@ def _bottom_clusters(lows: np.ndarray, base_lo: float) -> int:
 
 
 def scan_stock(args):
-    path, start, end, holds, control, triple, stop_mode, rev_min, rev, trail_ma = args
+    path, start, end, holds, control, triple, stop_mode, rev_min, rev, trail_ma, base_vol_max, pull_mode, black_n, wave_vol, drop_min, limit_h = args
     df = _load(path)
     if df is None:
         return []
@@ -115,6 +129,22 @@ def scan_stock(args):
         clusters = _bottom_clusters(lo_w, base_lo)
         if triple and clusters < 3:
             continue
+        if base_vol_max is not None:
+            if X - BASE_DAYS <= 20:
+                continue
+            if not v[X - BASE_DAYS : X].mean() / v[max(0, X - 3 * BASE_DAYS) : X - BASE_DAYS].mean() <= base_vol_max:
+                continue
+        if wave_vol == "thirds":
+            th = [v[X - BASE_DAYS + 20 * i : X - BASE_DAYS + 20 * (i + 1)].mean() for i in range(3)]
+            if not (th[0] > th[1] > th[2]):
+                continue
+        elif wave_vol == "bottoms":
+            hits = np.flatnonzero(lo_w <= base_lo * (1 + BOTTOM_TOL))
+            starts = [hits[0]] + [hits[i] for i in range(1, len(hits)) if hits[i] - hits[i - 1] >= BOTTOM_GAP]
+            cuts = [0] + starts[1:] + [BASE_DAYS]
+            wv = [v[X - BASE_DAYS + a : X - BASE_DAYS + b].mean() for a, b in zip(cuts[:-1], cuts[1:])]
+            if len(wv) < 3 or not all(x > y for x, y in zip(wv[:-1], wv[1:])):
+                continue
         info = {"x_date": idx[X].date().isoformat(), "base_range": round((base_hi / base_lo - 1) * 100, 1),
                 "bottoms": clusters}
         if control == "breakout":
@@ -122,6 +152,74 @@ def scan_stock(args):
                 events[X + 1] = (l[X], info)
             continue
         floor = base_hi * RETEST_FLOOR
+        if pull_mode == "doji":
+            D = None
+            for j in range(X + 1, min(X + MAX_WAIT, n - 2) + 1):
+                if c[j] < floor:
+                    break
+                body = abs(c[j] - o[j])
+                if drop_min is not None and not (c[j - 1] < o[j - 1] and c[j - 1] <= c[j - 2] * (1 - drop_min / 100)):
+                    continue
+                if body <= c[j] * 0.01 and body <= (h[j] - l[j]) * 0.25 and l[j] <= base_hi * 1.03:
+                    D = j
+                    break
+            if D is None:
+                continue
+            if rev_min is not None and not yoy[D] >= rev_min:
+                continue
+            pull_lo = l[X + 1 : D + 1].min()
+            stop = l[D] if stop_mode == "klow" else pull_lo
+            info.update({"k_date": idx[D].date().isoformat(), "pull_low": round(pull_lo, 2)})
+            if D + 1 not in events:
+                events[D + 1] = (stop, info)
+            continue
+        if pull_mode == "nblack":
+            B1 = last_b = K = None
+            nb = 0
+            for j in range(X + 1, min(X + MAX_WAIT, n - 2) + 1):
+                if c[j] < floor:
+                    break
+                if c[j] < o[j]:
+                    nb += 1
+                    last_b = j
+                    if B1 is None:
+                        B1 = j
+                elif nb >= black_n and c[j] > o[j] and c[j] >= c[last_b]:
+                    K = j
+                    break
+            if K is None:
+                continue
+            if rev_min is not None and not yoy[K] >= rev_min:
+                continue
+            pull_lo = l[B1 : K + 1].min()
+            stop = l[K] if stop_mode == "klow" else pull_lo
+            info.update({"b_date": idx[B1].date().isoformat(), "k_date": idx[K].date().isoformat(),
+                         "pull_low": round(pull_lo, 2)})
+            if K + 1 not in events:
+                events[K + 1] = (stop, info)
+            continue
+        if pull_mode == "black":
+            B = K = None
+            for j in range(X + 1, min(X + MAX_WAIT, n - 2) + 1):
+                if c[j] < floor:
+                    break
+                if B is None:
+                    if c[j] < o[j]:
+                        B = j
+                elif c[j] >= o[B]:
+                    K = j
+                    break
+            if K is None:
+                continue
+            if rev_min is not None and not yoy[K] >= rev_min:
+                continue
+            pull_lo = l[B : K + 1].min()
+            stop = l[K] if stop_mode == "klow" else pull_lo
+            info.update({"b_date": idx[B].date().isoformat(), "k_date": idx[K].date().isoformat(),
+                         "b_open": round(o[B], 2), "pull_low": round(pull_lo, 2)})
+            if K + 1 not in events:
+                events[K + 1] = (stop, info)
+            continue
         H, h_idx, K = h[X], X, None
         for j in range(X + 1, min(X + MAX_WAIT, n - 2) + 1):
             if c[j] < floor:
@@ -139,6 +237,15 @@ def scan_stock(args):
         pull_lo = l[h_idx + 1 : K].min()
         stop = l[K] if stop_mode == "klow" else pull_lo
         info.update({"k_date": idx[K].date().isoformat(), "post_high": round(H, 2), "pull_low": round(pull_lo, 2)})
+        if limit_h:
+            for j in range(K + 1, min(K + LIMIT_WAIT, n - 1) + 1):
+                if o[j] <= stop:
+                    break
+                if l[j] <= H:
+                    if j not in events:
+                        events[j] = (stop, info, min(o[j], H))
+                    break
+            continue
         if K + 1 not in events:
             events[K + 1] = (stop, info)
 
@@ -146,20 +253,21 @@ def scan_stock(args):
     for hold in holds:
         busy = -1
         for e in sorted(events):
-            stop, info = events[e]
+            stop, info, *px = events[e]
+            px = px[0] if px else None
             if e <= busy or e >= n or not (start_ts <= idx[e] <= end_ts) or locked_up(e):
                 continue
             if control == "breakout" and rev_min is not None and not yoy[e - 1] >= rev_min:
                 continue
-            res = _simulate(o, h, l, c, e, stop, hold, trail)
+            res = _simulate(o, h, l, c, e, stop, hold, trail, px)
             if res is None:
                 continue
             gross, x, why = res
             busy = x
             out.append({
                 "code": code, "hold": hold, "entry_date": idx[e].date().isoformat(),
-                "exit_date": idx[x].date().isoformat(), "entry": round(o[e], 2), "stop": round(stop, 2),
-                "risk_pct": round((1 - stop / o[e]) * 100, 2), "gross_pct": round(gross, 3),
+                "exit_date": idx[x].date().isoformat(), "entry": round(px or o[e], 2), "stop": round(stop, 2),
+                "risk_pct": round((1 - stop / (px or o[e])) * 100, 2), "gross_pct": round(gross, 3),
                 "net_pct": round(gross - COST, 3), "exit": why, "days": x - e + 1, **info,
             })
     return out
@@ -195,24 +303,45 @@ def main():
     ap.add_argument("--rev-yoy-min", type=float, default=None)
     ap.add_argument("--control", choices=["breakout"], default=None)
     ap.add_argument("--trail", choices=["ma10", "ma20"], default=None)
+    ap.add_argument("--base-vol-max", type=float, default=None)
+    ap.add_argument("--prices-dir", default="data/cache/prices")
+    ap.add_argument("--pullback", choices=["pct", "black", "nblack", "doji"], default="pct")
+    ap.add_argument("--wave-vol", choices=["bottoms", "thirds"], default=None)
+    ap.add_argument("--doji-after-drop", type=float, default=None)
+    ap.add_argument("--limit-at-h", action="store_true")
+    ap.add_argument("--black-n", type=int, default=3)
     a = ap.parse_args()
     holds = [int(x) for x in a.holds.split(",")]
-    paths = sorted(p for p in glob.glob("data/cache/prices/*.parquet") if Path(p).stem != "0050")
+    paths = sorted(p for p in glob.glob(f"{a.prices_dir}/*.parquet") if Path(p).stem != "0050")
     revenue = load_revenue() if a.rev_yoy_min is not None else {}
     jobs = [(p, a.start, a.end, holds, a.control, not a.no_triple, a.stop, a.rev_yoy_min,
-             revenue.get(Path(p).stem), a.trail) for p in paths]
+             revenue.get(Path(p).stem), a.trail, a.base_vol_max, a.pullback, a.black_n, a.wave_vol, a.doji_after_drop, a.limit_at_h) for p in paths]
     rows = []
     with ProcessPoolExecutor() as ex:
         for r in ex.map(scan_stock, jobs, chunksize=20):
             rows.extend(r)
     t = pd.DataFrame(rows)
     parts = [f"control_{a.control}" if a.control else f"retest_{a.stop}"]
+    if a.pullback == "black" and not a.control:
+        parts.append("black")
+    if a.pullback == "nblack" and not a.control:
+        parts.append(f"nblack{a.black_n}")
+    if a.pullback == "doji" and not a.control:
+        parts.append("doji")
+    if a.doji_after_drop is not None:
+        parts.append(f"drop{a.doji_after_drop:g}")
+    if a.wave_vol:
+        parts.append(f"wave{a.wave_vol}")
+    if a.limit_at_h:
+        parts.append("limitH")
     if a.no_triple:
         parts.append("notriple")
     if a.rev_yoy_min is not None:
         parts.append(f"rev{a.rev_yoy_min:g}")
     if a.trail:
         parts.append(f"trail{a.trail}")
+    if a.base_vol_max is not None:
+        parts.append(f"bv{a.base_vol_max:g}")
     name = "_".join(parts)
     period = f"{a.start.replace('-', '')}_{a.end.replace('-', '')}"
     if not t.empty:
