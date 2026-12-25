@@ -18,6 +18,10 @@
   setup ：杯與杯柄目前都成立、這個右杯緣還沒用過，明天收盤 > 觸發價（近 20 根最高）且 ≤ 右杯緣、量 ≥ 500 張就成為訊號
           （杯柄低以今天為止計；明天若跌破杯柄低使杯柄過深，條件可能不再成立）
 價格為還原權息價，停損與觸發價若剛好跨過除權息日，和券商報價會有差距。
+
+另外標記「底部安靜程度」= 左杯緣到訊號日前一天的日報酬標準差（%），只做前瞻紀錄、不影響是否列入。
+分界取回測 721 筆的三分位（data/prereg_base_quality_hypotheses_20261225.md）：≤ 1.65 安靜、> 2.12 震盪、其餘普通。
+回測中安靜組 PF 2.16 / 震盪組 1.45，但三段不一致，未通過預先登記，所以只記錄。
 """
 
 from __future__ import annotations
@@ -49,6 +53,8 @@ BREAKOUT_LOOKBACK = 20
 MIN_SIG_VOL = 500_000  # 股
 TAKE_PROFIT = 0.20
 MAX_HOLD = 60
+QUIET_MAX = 1.65  # 底部日報酬標準差 ≤ 此值 = 安靜
+NOISY_MIN = 2.12  # > 此值 = 震盪
 FETCH_DAYS = 700  # 約 760 根，足夠涵蓋 120 + 500 根回看
 FULL_ROWS = 640
 MIN_ROWS = 450  # 回測從第 450 根起算；不足就不可能成形
@@ -74,6 +80,8 @@ class CupHandleHit:
     close: float
     volume_lots: float
     risk_pct: float  # 以今日收盤估的停損距離（實際以明日開盤為準）
+    base_vol_pct: float  # 底部日報酬標準差（%），左杯緣到訊號日前一天
+    base_quiet: str  # "安靜" | "普通" | "震盪"（未驗證，只做紀錄）
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -83,6 +91,15 @@ def _clean(df: pd.DataFrame) -> pd.DataFrame:
     df = df[["open", "high", "low", "close", "volume"]].dropna()
     df = df[(df["close"] > 0) & (df["volume"] > 0)]
     return df[~df.index.duplicated(keep="last")].sort_index()
+
+
+def base_quietness(c: np.ndarray, L: int, t: int) -> Tuple[float, str]:
+    """左杯緣 L 到 t-1 的日報酬標準差（%）與分級；t 是訊號日（觀察名單用 last+1）。"""
+    seg = c[L : t]
+    ret = seg[1:] / seg[:-1] - 1
+    vol = float(np.std(ret) * 100) if len(ret) > 1 else float("nan")
+    label = "安靜" if vol <= QUIET_MAX else ("震盪" if vol > NOISY_MIN else "普通")
+    return round(vol, 2), label
 
 
 def _cup(h: np.ndarray, l: np.ndarray, t: int) -> Optional[dict]:
@@ -154,6 +171,7 @@ def find_cup_handle(df: pd.DataFrame, code: str = "") -> List[CupHandleHit]:
 
     def hit(kind: str, cup: dict, t: int, trigger: float) -> CupHandleHit:
         r2 = lambda x: round(float(x), 2)
+        bvol, quiet = base_quietness(c, cup["L"], t)
         return CupHandleHit(
             code=code, kind=kind, as_of=d(last), l_date=d(cup["L"]), cl_date=d(cup["CL"]), r_date=d(cup["R"]),
             rim_left=r2(cup["HL"]), rim_right=r2(cup["HR"]), cup_low=r2(cup["cup_low"]),
@@ -161,6 +179,7 @@ def find_cup_handle(df: pd.DataFrame, code: str = "") -> List[CupHandleHit]:
             handle_low=r2(cup["hlow"]), handle_depth_pct=round(float(cup["hdepth"]) * 100, 1),
             handle_bars=int(t - cup["R"] - 1), trigger=r2(trigger), close=r2(c[last]),
             volume_lots=float(round(v[last] / 1000)), risk_pct=round(float(1 - cup["hlow"] / c[last]) * 100, 1),
+            base_vol_pct=bvol, base_quiet=quiet,
         )
 
     hits: List[CupHandleHit] = []

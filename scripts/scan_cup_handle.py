@@ -62,15 +62,16 @@ def main() -> None:
             "代號": sig["code"], "名稱": sig["name"], "收盤": sig["close"], "停損": sig["handle_low"],
             "風險%(以收盤估)": sig["risk_pct"], "右杯緣": sig["rim_right"], "左杯緣日": sig["l_date"],
             "右杯緣日": sig["r_date"], "杯深%": sig["cup_depth_pct"], "杯柄深%": sig["handle_depth_pct"],
-            "量(張)": sig["volume_lots"],
+            "量(張)": sig["volume_lots"], "底部": sig["base_quiet"], "日波動%": sig["base_vol_pct"],
         }).to_string(index=False))
     print(f"\n【觀察名單】{len(setup)} 檔：收盤 > 觸發價、且 ≤ 右杯緣、量 ≥ 500 張即成訊號")
     if not setup.empty:
         print(pd.DataFrame({
             "代號": setup["code"], "名稱": setup["name"], "收盤": setup["close"], "觸發價(收盤>)": setup["trigger"],
             "距觸發%": setup["gap"].round(1), "右杯緣": setup["rim_right"], "杯柄低": setup["handle_low"],
-            "今日量(張)": setup["volume_lots"],
+            "今日量(張)": setup["volume_lots"], "底部": setup["base_quiet"], "日波動%": setup["base_vol_pct"],
         }).to_string(index=False))
+    print("\n底部安靜程度：左杯緣以來每日漲跌幅標準差，≤ 1.65% 安靜、> 2.12% 震盪。未驗證，只做紀錄。")
     print(f"已存檔：{out}")
 
 

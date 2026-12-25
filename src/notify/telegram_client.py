@@ -27,7 +27,13 @@ from src.screener.accumulation import (
     AccumulationAlert,
 )
 from src.screener.base_retest import HOLD_DAYS as BR_HOLD_DAYS, BaseRetestHit
-from src.screener.cup_handle import MAX_HOLD as CH_MAX_HOLD, TAKE_PROFIT as CH_TAKE_PROFIT, CupHandleHit
+from src.screener.cup_handle import (
+    MAX_HOLD as CH_MAX_HOLD,
+    NOISY_MIN as CH_NOISY_MIN,
+    QUIET_MAX as CH_QUIET_MAX,
+    TAKE_PROFIT as CH_TAKE_PROFIT,
+    CupHandleHit,
+)
 from src.screener.cyber_pqc_universe import THEME_LABEL
 from src.screener.pattern_match import PM_MIN_SCORE, PM_NOTE, PatternHit
 from src.screener.high_base import (
@@ -1098,17 +1104,23 @@ class TelegramClient:
                 f"   停損 {h.handle_low:.2f}（以收盤估 -{h.risk_pct:.1f}%）｜右杯緣 {h.rim_right:.2f}",
                 f"   杯 {h.l_date[:7]}→{h.r_date[:7]}（{h.cup_bars} 根、深 {h.cup_depth_pct:.0f}%）"
                 f"｜杯柄 {h.handle_bars} 根、深 {h.handle_depth_pct:.0f}%",
+                f"   底部：{h.base_quiet}（日波動 {h.base_vol_pct:.2f}%）",
             ]
         lines += ["", f"【觀察名單】{len(setups)} 檔：收盤 > 觸發價、且 ≤ 右杯緣、量 ≥ 500 張即成訊號"]
         for i, h in enumerate(setups[:max_setups], 1):
             gap = (h.trigger / h.close - 1) * 100
             lines.append(
                 f"{i}. {h.code} {stock_names.get(h.code, '')}｜收盤 {h.close:.2f}｜觸發 > {h.trigger:.2f}（{gap:+.1f}%）"
-                f"｜右杯緣 {h.rim_right:.2f}｜杯柄低 {h.handle_low:.2f}"
+                f"｜右杯緣 {h.rim_right:.2f}｜杯柄低 {h.handle_low:.2f}｜底部{h.base_quiet}"
             )
         if len(setups) > max_setups:
             lines.append(f"... 其餘 {len(setups) - max_setups} 檔")
-        lines += ["", "價格為還原權息價；杯柄期間若有除權息，停損價與券商報價會有差距。"]
+        lines += [
+            "",
+            f"底部安靜程度＝左杯緣以來每日漲跌幅標準差：≤ {CH_QUIET_MAX:.2f}% 安靜、> {CH_NOISY_MIN:.2f}% 震盪。"
+            "回測安靜組較好但未通過驗證，只做紀錄，不影響是否進場。",
+            "價格為還原權息價；杯柄期間若有除權息，停損價與券商報價會有差距。",
+        ]
         return "\n".join(lines)
 
     def notify_cup_handle_results(

@@ -7,7 +7,9 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from src.screener.cup_handle import MIN_SIG_VOL, find_cup_handle, signal_events
+import numpy as np
+
+from src.screener.cup_handle import MIN_SIG_VOL, base_quietness, find_cup_handle, signal_events
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cup_handle_2467.csv"
 
@@ -32,6 +34,8 @@ def test_signal_on_handle_breakout(frame):
     assert h.rim_right == pytest.approx(49.75, abs=0.01)
     assert h.trigger < h.close <= h.rim_right
     assert h.cup_bars >= 250
+    assert h.base_vol_pct == pytest.approx(1.53, abs=0.01)
+    assert h.base_quiet == "安靜"
 
 
 def test_setup_day_before(frame):
@@ -62,6 +66,14 @@ def test_close_above_right_rim_is_not_signal(frame):
     assert all(h.kind != "signal" for h in find_cup_handle(df, "2467"))
 
 
+def test_base_quietness_labels():
+    flat = np.full(50, 100.0)
+    assert base_quietness(flat, 0, 50) == (0.0, "安靜")
+    zigzag = 100 * np.cumprod(np.r_[1.0, np.tile([1.03, 1 / 1.03], 30)])
+    vol, label = base_quietness(zigzag, 0, len(zigzag))
+    assert vol > 2.12 and label == "震盪"
+
+
 def test_short_history_returns_empty(frame):
     assert find_cup_handle(frame.iloc[:300], "2467") == []
 
@@ -76,6 +88,8 @@ def test_telegram_summary_lists_signal_and_setup(frame):
     assert "停損 40.98" in text
     assert "【觀察名單】1 檔" in text
     assert "觸發 > 42.53" in text
+    assert "底部：安靜（日波動 1.53%）" in text
+    assert "底部安靜" in text and "只做紀錄" in text
 
 
 def test_latest_hits_drops_stale_stocks(frame):
