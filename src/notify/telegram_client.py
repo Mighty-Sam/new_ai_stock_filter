@@ -27,6 +27,7 @@ from src.screener.accumulation import (
     AccumulationAlert,
 )
 from src.screener.base_retest import HOLD_DAYS as BR_HOLD_DAYS, BaseRetestHit
+from src.screener.cup_handle import MAX_HOLD as CH_MAX_HOLD, TAKE_PROFIT as CH_TAKE_PROFIT, CupHandleHit
 from src.screener.cyber_pqc_universe import THEME_LABEL
 from src.screener.pattern_match import PM_MIN_SCORE, PM_NOTE, PatternHit
 from src.screener.high_base import (
@@ -1069,6 +1070,67 @@ class TelegramClient:
             self.send_photo(
                 path,
                 caption=f"📐 {h.code} {stock_names.get(h.code, '')}｜三重底回踩訊號｜停損 {h.pull_low:.2f}",
+            )
+
+    def format_cup_handle_summary(
+        self,
+        hits: List[CupHandleHit],
+        stock_names: Dict[str, str],
+        scan_date: str,
+        max_setups: int = 15,
+    ) -> str:
+        """長期杯柄（杯柄突破，前瞻觀察版）：今日訊號 + 觀察名單。"""
+        signals = sorted((h for h in hits if h.kind == "signal"), key=lambda h: h.risk_pct)
+        setups = sorted((h for h in hits if h.kind == "setup"), key=lambda h: h.trigger / h.close)
+        tp = int(CH_TAKE_PROFIT * 100)
+        lines = [
+            "☕ 長期杯柄突破｜前瞻觀察",
+            f"日期：{scan_date}",
+            "⚠️ 回測 2010–2026 扣成本 PF 1.70（三段 1.63 / 1.84 / 1.67）、勝率 52%，未達 PF 2；"
+            "條件取自敏感度測試變體，現在起前瞻驗證。停損約 10–15%，請控制部位。",
+            "",
+            f"【今日訊號】{len(signals)} 檔：明天開盤買（開盤鎖漲停或 ≤ 停損不買），停損＝杯柄低點，"
+            f"+{tp}% 停利，最多 {CH_MAX_HOLD} 個交易日",
+        ]
+        for i, h in enumerate(signals, 1):
+            lines += [
+                f"{i}. {h.code} {stock_names.get(h.code, '')}｜收盤 {h.close:.2f}｜量 {h.volume_lots:.0f} 張",
+                f"   停損 {h.handle_low:.2f}（以收盤估 -{h.risk_pct:.1f}%）｜右杯緣 {h.rim_right:.2f}",
+                f"   杯 {h.l_date[:7]}→{h.r_date[:7]}（{h.cup_bars} 根、深 {h.cup_depth_pct:.0f}%）"
+                f"｜杯柄 {h.handle_bars} 根、深 {h.handle_depth_pct:.0f}%",
+            ]
+        lines += ["", f"【觀察名單】{len(setups)} 檔：收盤 > 觸發價、且 ≤ 右杯緣、量 ≥ 500 張即成訊號"]
+        for i, h in enumerate(setups[:max_setups], 1):
+            gap = (h.trigger / h.close - 1) * 100
+            lines.append(
+                f"{i}. {h.code} {stock_names.get(h.code, '')}｜收盤 {h.close:.2f}｜觸發 > {h.trigger:.2f}（{gap:+.1f}%）"
+                f"｜右杯緣 {h.rim_right:.2f}｜杯柄低 {h.handle_low:.2f}"
+            )
+        if len(setups) > max_setups:
+            lines.append(f"... 其餘 {len(setups) - max_setups} 檔")
+        lines += ["", "價格為還原權息價；杯柄期間若有除權息，停損價與券商報價會有差距。"]
+        return "\n".join(lines)
+
+    def notify_cup_handle_results(
+        self,
+        hits: List[CupHandleHit],
+        stock_names: Dict[str, str],
+        scan_date: str,
+        chart_paths: Optional[Dict[str, Path]] = None,
+        batch_delay: float = 1.0,
+    ) -> None:
+        if not self.configured:
+            logger.warning("Telegram 未設定")
+            return
+        self.send_message(self.format_cup_handle_summary(hits, stock_names, scan_date))
+        for h in hits:
+            path = (chart_paths or {}).get(h.code)
+            if h.kind != "signal" or path is None or not path.exists():
+                continue
+            time.sleep(batch_delay)
+            self.send_photo(
+                path,
+                caption=f"☕ {h.code} {stock_names.get(h.code, '')}｜長期杯柄突破｜停損 {h.handle_low:.2f}",
             )
 
     def notify_high_base_results(

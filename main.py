@@ -23,6 +23,7 @@ from src.data.stock_metadata import get_stock_metadata, lookup_metadata
 from src.notify.telegram_client import TelegramClient
 from src.screener.accumulation import scan_accumulation
 from src.screener.base_retest import latest_hits, scan_base_retest
+from src.screener.cup_handle import latest_hits as latest_cup_hits, scan_cup_handle
 from src.screener.high_base import scan_high_base
 from src.screener.limit_up_contraction import scan_limit_up_contraction
 from src.screener.optimized_filter import filter_optimized
@@ -123,6 +124,11 @@ def parse_args() -> argparse.Namespace:
         help="預設流程中略過三重底回踩（登記版）掃描與推播",
     )
     parser.add_argument(
+        "--skip-cup-handle",
+        action="store_true",
+        help="預設流程中略過長期杯柄突破（前瞻觀察）掃描與推播",
+    )
+    parser.add_argument(
         "--all-strategies",
         action="store_true",
         help=(
@@ -172,6 +178,49 @@ def run_base_retest(args: argparse.Namespace, stock_names: dict) -> None:
         client.notify_base_retest_results(hits, stock_names, date_label, chart_paths=chart_paths)
     except Exception:  # 不影響前面已完成的推播
         logger.exception("三重底回踩掃描失敗")
+
+
+def run_cup_handle(args: argparse.Namespace, stock_names: dict) -> None:
+    """長期杯柄突破（clear100 變體，回測 PF 1.70，前瞻觀察）：今日訊號 + 觀察名單。"""
+    if args.skip_cup_handle:
+        return
+    try:
+        output_dir = Path(args.output_dir) / "cup_handle"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        scan = scan_cup_handle(max_workers=args.workers, stock_limit=args.limit, trading_day=True)
+        hits = latest_cup_hits(scan)
+        scan_date = max((h.as_of for h in hits), default=scan.scan_date.isoformat())
+        if hits:
+            pd.DataFrame([h.to_dict() for h in hits]).to_csv(output_dir / f"cup_handle_{scan_date}.csv", index=False)
+        chart_paths = {}
+        fetcher = PriceFetcher()
+        for h in hits:
+            if h.kind != "signal":
+                continue
+            df = fetcher.fetch(h.code, days=900, min_rows=1)
+            if df is not None:
+                bars = int((df.index >= pd.Timestamp(h.l_date)).sum()) + 30  # 畫出整個杯身
+                chart_paths[h.code] = plot_candlestick(
+                    df=df,
+                    stock_code=h.code,
+                    stock_name=stock_names.get(h.code, ""),
+                    signal_date=pd.Timestamp(h.as_of),
+                    output_path=output_dir / f"{h.code}.png",
+                    bars=bars,
+                )
+        logger.info(
+            "長期杯柄：訊號 %d 檔、觀察 %d 檔",
+            sum(h.kind == "signal" for h in hits),
+            sum(h.kind == "setup" for h in hits),
+        )
+        client = TelegramClient()
+        date_label = scan_date.replace("-", "/")
+        if args.dry_run:
+            print(client.format_cup_handle_summary(hits, stock_names, date_label))
+            return
+        client.notify_cup_handle_results(hits, stock_names, date_label, chart_paths=chart_paths)
+    except Exception:  # 不影響前面已完成的推播
+        logger.exception("長期杯柄掃描失敗")
 
 
 def run_high_win_only(args: argparse.Namespace) -> int:
@@ -236,6 +285,7 @@ def run_high_win_only(args: argparse.Namespace) -> int:
     else:
         client.notify_high_base_results(chart_paths=chart_paths, **common)
     run_base_retest(args, stock_names)
+    run_cup_handle(args, stock_names)
     return 0
 
 

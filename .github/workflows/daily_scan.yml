@@ -77,4 +77,6 @@ jobs:
             output/volume_surge/*.png
             output/base_retest/*.png
             output/base_retest/*.csv
+            output/cup_handle/*.png
+            output/cup_handle/*.csv
           retention-days: 7
